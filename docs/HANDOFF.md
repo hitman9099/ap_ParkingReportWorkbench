@@ -4,7 +4,7 @@
 
 - 项目是 Windows x64 免安装桌面应用。Electron 管理界面和任务，由 Python 工作程序通过 Scrapling／Patchright 查询利民停车管理平台，处理 `.xlsx` 使用 openpyxl 和 lxml。
 - 已发布基线为 `v1.0.6`，对应提交 `f0b7475c94eadd22ab1c597acb523ba056f59ea8`。发布时已核验应用启动、内置 Chromium、工作程序和 GitHub 附件校验值。继续开发前以当前源码和 Git 状态为准。 [GitHub Release v1.0.6](https://github.com/hitman9099/ap_ParkingReportWorkbench/releases/tag/v1.0.6)
-- 工作区的已构建包位于 `desktop/dist/v1.0.6/ANPING.exe`。全新检出可从 Release 直接取得，或按 [README](../README.md#从源码构建) 构建。`.venv`、构建目录、正式台账、报表和会话属于本地数据。
+- 全新检出可从 Release 取得现有便携包，也可按 [README](../README.md#从源码构建) 构建。默认构建产物为 `desktop/dist/ANPING.exe`。`.venv`、构建目录、正式台账、报表和会话属于本地数据。
 
 接手先执行下面两个命令。修改前确认目标是界面、任务流程、报表汇总还是发布，使用相应入口验证。
 
@@ -70,7 +70,7 @@ npm --prefix desktop run check
 node --check .\desktop\src\renderer\renderer.js
 ```
 
-开发启动从 `desktop` 运行 `npm start`。没有 `build/chromium` 时先运行 `.\build.ps1 -Target browser`。开发端默认从项目 `.venv` 启动 Python，也可用 `PARKING_WORKER_PYTHON` 指定开发解释器。仓库内的离线入口是下方启动检查；更深的回归用临时目录和合成数据按下表准备。
+开发启动从 `desktop` 运行 `npm start`。没有 `build/chromium` 时先运行 `.\build.ps1 -Target browser`。首次开发启动可能补下载 Electron。开发端默认从项目 `.venv` 启动 Python，也可用 `PARKING_WORKER_PYTHON` 指定开发解释器。仓库内的离线入口是下方启动检查；更深的回归用临时目录和合成数据按下表准备。
 
 | 改动 | 至少核验 |
 | --- | --- |
@@ -81,10 +81,14 @@ node --check .\desktop\src\renderer\renderer.js
 
 ### 便携版离线启动检查
 
-把示例中的 EXE 路径替换为待验收产物。`--smoke-output` 让 Electron 隔离用户配置并隐藏窗口，启动内置工作程序的 `--help`，输出 JSON，随后退出。它适合检查打包与 IPC，线上导出须另行验证。
+下面的命令从仓库根目录运行，默认检查 `build.ps1` 生成的 EXE。仅当打包时指定了输出目录，才需要改第一行路径。`--smoke-output` 让 Electron 隔离用户配置并隐藏窗口，启动内置工作程序的 `--help`，输出 JSON，随后退出。它适合检查打包与 IPC，线上导出须另行验证。
 
 ```powershell
-$exe = (Resolve-Path -LiteralPath '.\desktop\dist\v1.0.6\ANPING.exe').Path
+$exe = (Resolve-Path -LiteralPath '.\desktop\dist\ANPING.exe').Path
+$version = (Get-Content -LiteralPath '.\desktop\package.json' -Raw | ConvertFrom-Json).version
+if ((Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -ne $version) {
+    throw "EXE 版本与源码版本不一致，请重新构建 $version"
+}
 $runFolder = Join-Path ([IO.Path]::GetTempPath()) ('parking-smoke-' + [guid]::NewGuid())
 New-Item -Path $runFolder -ItemType Directory | Out-Null
 $output = Join-Path $runFolder 'smoke.json'
@@ -97,7 +101,10 @@ if ($state.title -ne '停车报表工作台' -or -not $state.packaged -or
     throw "便携版资源或界面检查失败，详情见 $output"
 }
 $state | Select-Object title, packaged, bundledBrowser, workerExitCode, workerChoices
+Write-Output $output
 ```
+
+2026-12-02 从 GitHub 的 `a570c9b` 全新克隆验证过上述流程。环境为 Windows x64、PowerShell 7.6.9、Python 3.13.18 和 Node.js 24.20.0。重新安装 Python 和 npm 依赖，并从空 Chromium 缓存运行默认构建。开发版和 v1.0.6 便携版均通过隔离启动，包内 Chromium 能加载本地测试页面。此次验收范围为构建和离线启动。
 
 ## 发布和复核
 

@@ -47,19 +47,36 @@
 
 ## 从源码构建
 
-准备 Windows x64、Python 3.13 和 Node.js 24（含 npm）。在 PowerShell 中进入仓库根目录，运行以下命令。
+准备 Windows x64、Git、Python 3.13 x64（含 `venv`、`pip`）和 Node.js 24（含 npm）。从要保存项目的父目录打开 PowerShell，执行下面的命令。
 
 ```powershell
-py -3.13 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements-build.txt
-Set-Location desktop
-npm ci
-.\build.ps1
+git clone --branch main https://github.com/hitman9099/ap_ParkingReportWorkbench.git ParkingReportWorkbench
+Set-Location .\ParkingReportWorkbench
 ```
 
-如果使用的 Python 3.13 已在 `PATH` 中，可用 `python -m venv .venv` 创建虚拟环境。
+在仓库根目录按本机环境选一条命令创建 `.venv`。
 
-产物位于 `desktop/dist/ANPING.exe`。联网构建会下载 npm 依赖、Electron 和匹配 Patchright 版本的 Chromium，Python 构建依赖由 [`requirements-build.txt`](requirements-build.txt) 固定。分步构建和开发启动见[桌面客户端构建说明](desktop/README.md)。
+| Python 环境 | 命令 |
+| --- | --- |
+| 有 Python Launcher | `py -3.13 -m venv .venv` |
+| `python --version` 显示 Python 3.13 | `python -m venv .venv` |
+| 已安装 Python 3.13，但命令缺失或只找到 Microsoft Store 别名 | `& 'C:\实际安装路径\python.exe' -m venv .venv`（替换为实际路径） |
+
+可用 `Get-Command py, python -All -ErrorAction SilentlyContinue` 检查命令来源。如果只看到 Store 别名，可在 `%LOCALAPPDATA%\Programs\Python` 或 `%APPDATA%\uv\python` 查找已安装的解释器，用其完整路径运行 `--version` 确定版本。如果尚无 Python 3.13 x64，先安装再创建虚拟环境。创建后直接使用项目的解释器，无需激活虚拟环境。
+
+```powershell
+.\.venv\Scripts\python.exe --version
+.\.venv\Scripts\python.exe -m pip install -r requirements-build.txt
+.\.venv\Scripts\python.exe -m pip check
+Push-Location .\desktop
+npm ci
+.\build.ps1
+Pop-Location
+```
+
+默认产物位于 `desktop/dist/ANPING.exe`，可用[便携版离线启动检查](docs/HANDOFF.md#便携版离线启动检查)验证。首次构建会下载 Python 和 npm 依赖、Electron、Chromium 及 Windows 打包工具。Python 直接依赖版本见 [`requirements-build.txt`](requirements-build.txt)。分步构建和开发启动见[桌面客户端构建说明](desktop/README.md)。
+
+如果首次构建因 Chromium 下载中断而退出，可在 `desktop` 先重跑 `.\build.ps1 -Target browser`。浏览器准备成功后，再运行 `.\build.ps1` 完成打包。
 
 下载的便携包可用 PowerShell 核对 SHA-256，并与对应 Release 页中的值比较。
 
