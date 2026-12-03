@@ -1,17 +1,42 @@
 # 停车报表工作台 · 工程交接
 
-## 接手入口
+## 第一次接手
 
-- 项目是 Windows x64 免安装桌面应用。Electron 管理界面和任务，由 Python 工作程序通过 Scrapling／Patchright 查询利民停车管理平台及智慧停车。Excel 使用 openpyxl 和 lxml 处理。
-- 当前构建版本为 **v1.2.1**，由 `desktop/package.json` 和 `desktop/package-lock.json` 定义。公开便携版仍见 [GitHub Release v1.0.6](https://github.com/hitman9099/ap_ParkingReportWorkbench/releases/tag/v1.0.6)。
-- 要运行当前源码功能，按 [README 的构建步骤](../README.md#从源码构建) 生成 `desktop/dist/ANPING.exe`。 `.venv`、构建目录、正式台账、报表和会话属于本地数据。
+停车报表工作台是 Windows x64 免安装应用。Electron 管理界面与任务，Python 工作程序通过 Scrapling／Patchright 查询两个停车平台，以 openpyxl 和 lxml 生成并核验 Excel。
 
-接手先执行下面两个命令。修改前确认目标是界面、任务流程、报表汇总还是发布，使用相应入口验证。
+1. 阅读 [AGENTS.md](../AGENTS.md)，在项目根目录核对工作区与远端。2026-12-03 的交接基线为 GitHub `main` 上的 `ad29a0d`，包含双平台、智慧停车限流控制和「已运营停车场台账2」名称。继续开发时以实际取到的提交为准。[工程仓库](https://github.com/hitman9099/ap_ParkingReportWorkbench)
+2. 在 Windows x64 上准备 Git、Python 3.13 x64、Node.js 24 和 npm，按 [README 的构建步骤](../README.md#从源码构建) 克隆并安装依赖。仓库根目录使用 `.venv`，Electron 依赖安装在 `desktop`。默认产物为 `desktop/dist/ANPING.exe`。
+3. 开始改代码前，至少运行 [开发检查](#开发与验收) 中的测试。验证界面时可用隔离配置启动；核验报表时先用合成数据。真实账号由用户在官方页面授权，平台操作按本次任务的授权范围执行。
+4. 接手未完成任务时，先找到对应的历史项和输出目录，按 [已有任务排查顺序](#已有任务排查顺序) 读取证据。选择「继续未完成」会使用同一统计条件；需要改变条件时新建任务。
+
+当前源码的版本字段为 **v1.2.1**，位于 `desktop/package.json` 和 `desktop/package-lock.json`。源码提交、Windows 便携包、真实平台验收和 GitHub Release 各自有独立的验收记录。 [已发布的 v1.0.6 便携版](https://github.com/hitman9099/ap_ParkingReportWorkbench/releases/tag/v1.0.6)
 
 ```powershell
 git status --short --branch
 git log -4 --oneline --decorate
+git ls-remote origin refs/heads/main
 ```
+
+## 业务入口与统计口径
+
+正常入口为 Electron 侧栏 → `preload.cjs` → `main.cjs` → `desktop/worker/main.py` → 平台查询 → 报表核验 → 台账副本。
+
+| 界面名称 | 持久化业务标识 | 输入与写入范围 |
+| --- | --- | --- |
+| 已运营停车场台账 | `operated` | 台账、首尾日期和输出目录。更新月总停车时长并生成核对页。 |
+| 已运营停车场台账2 | `unfilled` | 另需同一统计期间的月租明细。核验时长、日均停车量、月租车数、过饱和和收入，沿用泊位利用率公式。 |
+
+历史记录和续跑使用业务标识。界面名称更新后，原有 `unfilled` 任务仍可从「已运营停车场台账2」筛出。
+
+| 项目 | 利民停车管理平台 | 智慧停车 |
+| --- | --- | --- |
+| 车场范围 | 普通台账地块，经项目编号、规范化名称或经核实的别名确认。 | 北街建行门前路外停车场、通州区西门绿洲路外停车场、通州区梨园中路路外停车场。 |
+| 日期和通道 | 含首尾日期，出入状态留空，每个入场通道单独查询。按记录状态核验入场或出场时间。 | 含首尾日期，按入场时间筛选，出入状态为全部。每个入场通道按至多 16 天分段。 |
+| 月总停车时长 | 累加可解析的出场停车时长。 | 累加符合入场时间条件且可解析的页面停车时长。 |
+| 台账2日均停车量 | 平台查询总条数 ÷ 含首尾的统计天数，入场和出场均计入。 | 月总停车时长（小时）÷ 30。 |
+| 台账2临停金额 | 「电子支付账单」的临停交易金额。 | 「收费日报」的实收金额，按至多 32 天分段。 |
+
+两套时长均换算成小时并显示两位小数。台账2的过饱和以未舍入的日均值与规划车位数比较；收入为临停金额加月租金额，预算为实收的 80%。月租人数、金额及临停数据分别核验，缺项在副本中保留相关字段的原值并记录原因。
 
 ## 代码导航
 
@@ -30,21 +55,19 @@ git log -4 --oneline --decorate
 
 `parking_batch.py`、`parking_export.py` 的独立命令保留旧的出场口径和默认日期。`parking_channel_batch.py` 的独立命令仍从 TXT 名单读取地块。桌面流程从界面传入 Excel 台账和日期，复用共用模块的函数。新增桌面能力时需验证 `desktop/worker/main.py run --request` 入口。
 
-工作程序请求由 Electron 写成临时 JSON，含 `ledger`、`outputDir`、`profile`、`start`、`end` 和 `workers`，可带 `browser`、`cancelFile`。 `business` 为 `operated` 或 `unfilled`，缺省按 `operated` 处理。「已运营停车场台账2」使用 `unfilled`，另需 `rent` 指向月租明细。缺少业务标识的旧历史按 `operated` 分类。取消标记须位于任务目录。进度和结果由 `progress`、`issues`、`log`、`auth`、`result` 等事件传回界面。新增 IPC 时，同时核对 preload 暴露接口、主进程对本地页面来源的校验和任务文件路径范围。
+工作程序请求由 Electron 写成临时 JSON。必需字段为 `ledger`、`outputDir`、`profile`、`start`、`end`，可带 `workers`、`browser`、`cancelFile`、`business`。日期采用 `YYYY-MM-DD`，输出目录须已存在，取消标记须位于任务目录。`unfilled` 另需 `rent` 指向月租明细，缺少业务标识的请求和旧历史按 `operated` 处理。进度和结果由 `progress`、`issues`、`log`、`auth`、`result` 等 UTF-8 JSON Lines 事件传回界面。新增 IPC 时须核对 preload 暴露接口、主进程对本地页面来源的校验和任务文件路径范围。
 
 ## 业务流程和边界
 
-1. **验证会话。** 点击「验证浏览器」后先检查保存的登录会话。平台的项目管理菜单可能在拒绝过期会话前短暂出现。客户端等待项目目录查询成功才确认登录，导出直接复用首次目录结果。平台返回 401、1102 或跳回登录时，客户端提示重新验证。需要登录时，用户在官方页面用账号密码完成人工验证。后台导出使用无界面会话，登录快照由 Windows DPAPI 保护。应用设置和历史保存在 `%APPDATA%\ParkingReportWorkbench`，其中的 `browser` 含本机浏览器会话，按当前 Windows 用户使用。
+1. **验证会话。** 「验证浏览器」分别核对两个平台的目录权限。利民的项目管理菜单可能在拒绝过期会话前短暂出现，须等待实际目录响应成功。返回 401、1102 或跳回登录时，核对对应平台的状态。需要登录时由用户在官方页面完成验证。导出使用 Scrapling 后台会话，快照由 Windows DPAPI 保护。
 2. **读取台账并匹配。** 台账须恰有一张可见工作表在前 100 行内含 `地块名称` 和 `月总停车时长（小时）` 同行表头，地块名称须为唯一文本。可附同行的 `项目编号` 或 `项目编码` 列。项目目录按编号、规范化名称和已核实别名确认对应关系，同任务续跑也会参考已核验编号。简称和关键词用来查找候选，自动确认仍需明确编号或可信的名称对应。任务明细及台账记录搜索词、候选名称与编号、冲突或查询失败原因。
-3. **查询通道并提交报表。** 查询路径为「项目管理 → 项目/编码 → 车场 → 记录查询 → 车辆进出记录」；首日 `00:00:00` 到末日 `23:59:59`，出入状态留空。每个可选入场通道独立查询，零条直接记入核对结果。平台生成的报表在「报表汇总 → 报表导出下载」取得。
-4. **核验并生成工作簿。** 报表核对项目、通道、事件日期和条数。入场记录按入场时间校核，出场记录按出场时间校核。有效出场停车时长按报表分钟累加后除以 60，台账值显示两位小数。出场缺少入场时间或时间差异常时仍按可解析的报表时长取值，并记录问题。缺少或无法解析的时长、仅入场的记录都不进入时长合计。
+3. **查询通道并取得明细。** 利民路径为「项目管理 → 项目/编码 → 车场 → 记录查询 → 车辆进出记录」，从「报表汇总 → 报表导出下载」下载。智慧停车路径为「车场管理 → 报表查询 → 车辆进出记录」，按通道保存页面查询结果。日期统一覆盖首日 `00:00:00` 至末日 `23:59:59`，零条通道也写入核对结果。
+4. **核验并生成工作簿。** 核对项目、通道、日期和条数，再按对应平台的时长口径汇总。利民的出场记录若缺少入场时间或时间差异常，仍按可解析的报表时长累计，并记录该问题。智慧停车核验的是入场时间，出场时间可以落在统计范围之外。
 5. **完成或待核对。** 地块所有通道通过核验或查询为零，且目标格没有公式时，才写入该地块。其余格保留原值或公式。在副本的「车场查找与导出」「最终汇总」中标明关键词匹配、失败原因、源台账公式问题及需核对的异常。完整的车辆明细在通道汇总工作簿中。
 
 `_duplicate_group` 将相同订单号作为复核线索。只有项目、车牌、入场时间、出入场通道一致且各行都有有效出场记录时，才建议保留最晚出场并列出拟扣减分钟。汇总主值保留原报表口径。调整扣减规则属于业务口径变更，须有用户依据。
 
-「已运营停车场台账2」中，利民车场的日均停车量使用各入场通道已核验的平台查询总条数之和，除以含首尾的统计天数。入场和出场都计入。以通道核对表为计数依据，并核对明细实际行数。同一通道只计一次，通道未全部核验的地块列为待核对。过饱和按未舍入的日均停车量与规划车位数比较。
-
-「已运营停车场台账2」独立核验月租人数、月租金额和临停交易金额。两项金额均有效时写入实收，预算按实收的 80% 计算。显式零值按零处理，缺项保留原值并记录原因。泊位利用率沿用源表公式。
+日均停车量以通道核对表及明细实际行数为依据，每个通道只计一次。月租和临停收入均接受显式零值，平台查询失败保留失败状态。
 
 ## 任务、续跑与性能
 
@@ -61,10 +84,25 @@ git log -4 --oneline --decorate
 | --- | --- |
 | 新建页显示上次任务 | `new-export` IPC 是否清空当前任务，`renderer.js` 是否仍将历史快照赋给新建页。分别测试首次启动、在新建页再点新建、历史页新建和主动续跑。 |
 | 登录后仍要求验证 | 看窗口是否出现「项目管理」、当前服务商页面是否正常、后台能否恢复标签页状态。使用界面的验证入口，保留用户的真实配置，离线测试用隔离配置。 |
+| 智慧停车显示「平台限流待续」 | 先查看任务的 `pausedUntil` 和界面的最早续跑时间。冷却期内续跑不会向智慧停车发请求，已核验车场仍可复用。达到界面时间后，再按本次授权继续。 |
 | 进度百分比不动或部分完成 | 同时看进度清单修改时间、任务日志及明细、`任务结果.json`。区分仍在等待平台、正在汇总、任务已停止和已完成但有问题。 |
 | 车场未找到或匹配歧义 | 打开「车场查找与导出」或「最终汇总」核对实际搜索词、候选名称和编码。沿 `resolve_roster` 检查目录覆盖、空结果、方位或场号冲突及平台查询失败。已通过核验的名称和编号可补入 `ALIASES`。 |
 | 通道条数不一致或报表生成超时 | 使用核对表、原始报表和 `.pending` 查明待生成、歧义或范围不符。用「继续未完成」复查原任务。 |
 | 台账总时长和预期不同 | 先看该地块各通道是否通过核验，再对照「最终汇总」的未计入行、重复订单建议和未更新地块原值。用原始台账对照写入副本。 |
+
+### 已有任务排查顺序
+
+从历史记录的「打开目录」进入对应任务，按下面顺序核对。
+
+| 读取对象 | 核对内容 |
+| --- | --- |
+| `任务结果.json` | 实际终态、可否续跑、产物位置、完成数和问题列表。历史恢复以此为依据。 |
+| `入场通道导出进度.json` | `scope`、名单、来源平台、项目和通道标识、核验状态、原始报表路径及账单状态。 |
+| `请求统计*.json` | 平台请求数、耗时、并行度、智慧停车限流次数和冷却截止时间。比较时使用同一查询范围和相同计数口径。 |
+| 通道核对表及台账副本 | 对照各通道查询与核验条数，再读「最终汇总」「车场查找与导出」。涉及智慧停车时继续核对「智慧停车分段核对」中的日期、通道和实收来源。 |
+| `.pending/` | 利民已提交、待核对的报表线索。下载失败时优先用原提交续跑。 |
+
+运行配置在 `%APPDATA%\ParkingReportWorkbench\settings.json`，包含历史和偏好。平台会话放在同一目录下的 `browser`，智慧停车使用 `browser\cxyun`，其中 `report-cooldown.json` 以 Unix 时间戳记录冷却截止时间。任务产物以历史记录里的输出路径为准。账号、会话、车牌、业务 Excel、原始报表和任务输出均在本机使用。
 
 ## 智慧停车查询
 
@@ -78,7 +116,7 @@ git log -4 --oneline --decorate
 
 ## 开发与验收
 
-全新环境按 [README](../README.md#从源码构建) 安装依赖。Windows 开发环境优先用项目 `.venv`，避免误用系统商店别名。下面命令从项目根目录运行。
+全新环境按 [README](../README.md#从源码构建) 安装依赖。如果系统的 `python` 指向 Microsoft Store 别名，用已安装的 Python 3.13 x64 解释器创建仓库自己的 `.venv`。以下检查从仓库根目录运行。
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip check
@@ -88,14 +126,42 @@ node --check .\desktop\src\renderer\renderer.js
 .\.venv\Scripts\python.exe -m unittest discover -s desktop/worker/tests -v
 ```
 
-开发启动从 `desktop` 运行 `npm start`。没有 `build/chromium` 时先运行 `.\build.ps1 -Target browser`。首次开发启动可能补下载 Electron。开发端默认从项目 `.venv` 启动 Python，也可用 `PARKING_WORKER_PYTHON` 指定开发解释器。仓库内的离线入口是下方启动检查；更深的回归用临时目录和合成数据按下表准备。
+要打开开发界面，从 `desktop` 运行 `npm start`，首次启动时 Electron 可能准备开发用二进制。没有 `build/chromium` 时，先运行 `.\build.ps1 -Target browser`。开发端默认使用项目的 `.venv`，也可用 `PARKING_WORKER_PYTHON` 指定开发解释器。需要构建全包时，在 `desktop` 运行 `.\build.ps1`，依次准备 Chromium、Python 工作程序和便携 EXE。
+
+只查工作程序的参数时，可在仓库根目录运行以下命令。实际运行 `verify` 或 `run` 会使用平台会话，按本次授权选择范围。
+
+```powershell
+.\.venv\Scripts\python.exe .\desktop\worker\main.py --help
+.\.venv\Scripts\python.exe .\desktop\worker\main.py verify --help
+.\.venv\Scripts\python.exe .\desktop\worker\main.py run --help
+```
 
 | 改动 | 至少核验 |
 | --- | --- |
 | 界面／IPC | 未登录、运行中、新建导出、续跑、成功、部分完成、失败、停止。窄窗口单列和大窗口双列，弹窗操作按钮仍可用。 |
 | 匹配／下载／并行 | 核验完整名称、已确认别名、台账编号、编号冲突、方位或场号不同、关键词空结果和查询超时。检查任务明细和两张台账核对页记录一致。再覆盖多通道、报表数量不符、辅助会话启动失败、取消和续跑。并行前后相同输入的车场、通道、行数一致，每条工作项只处理一次。 |
 | 台账核验／公式 | 合成 `.xlsx` 覆盖有效出场、缺时长、缺入场、重复订单、通道未完整、原公式。有明确条数、时长及格式预期，并用 Excel 读回核对。 |
+| 智慧停车分段／限流 | 核对 16 天和 32 天分段的首尾衔接、车辆实际页数与记录数、收费日报实收字段、整任务只重试一次、冷却续跑零请求及已完成车场复用。离线用 `desktop/worker/tests/test_cxyun.py`，线上另记真实响应。 |
 | 打包 | 检查 Windows 版本资源、内置 Chromium 和 Worker 启动；核对界面名称及 `workerChoices`。登录和真实报表出口按需独立验收。 |
+
+### 开发版隔离启动检查
+
+先安装依赖并准备 Chromium，再从仓库根目录执行。命令使用临时用户配置，读取启动结果后自动退出。
+
+```powershell
+$runFolder = Join-Path ([IO.Path]::GetTempPath()) ('parking-dev-smoke-' + [guid]::NewGuid())
+New-Item -Path $runFolder -ItemType Directory | Out-Null
+$output = Join-Path $runFolder 'smoke.json'
+npm --prefix desktop start -- "--smoke-output=$output"
+if ($LASTEXITCODE -ne 0) { throw '开发版启动失败' }
+$state = Get-Content -LiteralPath $output -Raw -Encoding utf8 | ConvertFrom-Json
+if ($state.title -ne '停车报表工作台' -or $state.packaged -or
+    -not $state.bundledBrowser -or $state.workerExitCode -ne 0 -or
+    $state.body -notmatch '已运营停车场台账2') {
+    throw "开发版资源或界面检查失败，详情见 $output"
+}
+$state | Select-Object title, packaged, bundledBrowser, workerExitCode, workerChoices
+```
 
 ### 便携版离线启动检查
 
@@ -115,20 +181,28 @@ if ($run.ExitCode -ne 0) { throw "便携版启动检查失败，退出码 $($run
 $state = Get-Content -LiteralPath $output -Raw -Encoding utf8 | ConvertFrom-Json
 if ($state.title -ne '停车报表工作台' -or -not $state.packaged -or
     -not $state.bundledBrowser -or $state.workerExitCode -ne 0 -or
-    ($state.workerChoices -join ',') -ne '1,2,3,4') {
+    ($state.workerChoices -join ',') -ne '1,2,3,4' -or
+    $state.body -notmatch '已运营停车场台账2' -or $state.body -notmatch '智慧停车') {
     throw "便携版资源或界面检查失败，详情见 $output"
 }
 $state | Select-Object title, packaged, bundledBrowser, workerExitCode, workerChoices
+Get-FileHash -LiteralPath $exe -Algorithm SHA256
 Write-Output $output
 ```
 
-2026-12-02 从 GitHub 的 `a570c9b` 全新克隆验证过上述流程。环境为 Windows x64、PowerShell 7.6.9、Python 3.13.18 和 Node.js 24.20.0。重新安装 Python 和 npm 依赖，并从空 Chromium 缓存运行默认构建。开发版和 v1.0.6 便携版均通过隔离启动，包内 Chromium 能加载本地测试页面。此次验收范围为构建和离线启动。
+### 验收记录与待处理项
 
-2026-12-03 验证了 v1.1.4 的便携版启动、编号与简称匹配、原因写入、日均与时长回归。真实平台只读复查覆盖 37 个地块，16 个匹配、20 个无结果、1 个候选方位不符，耗时 13.6 秒，浏览器记录 159 次 HTTP 请求、38 次 API 请求，API 峰值并发为 5。该次实测覆盖查询阶段，平台 SQL 和多人并发负载未测。
+| 日期与版本 | 已验证 | 待处理或验收边界 |
+| --- | --- | --- |
+| 2026-12-03，`ad29a0d`、v1.2.1 | 从 GitHub 全新克隆，在独立目录重新创建 `.venv` 并执行 `npm ci` 和默认构建。8 项离线测试、开发版和便携版隔离启动均通过，包内 Chromium 可加载本地页面。 | Windows x64，PowerShell 7.6.9、Python 3.13.18、Node.js 24.20.0。复用了本机通用下载缓存，验收覆盖构建和离线启动。 |
+| 2026-12-03，v1.2.1 | 智慧停车后台验证通过。北街建行门前的逐通道分段明细可核验并复用。三处车场的收费日报均可读取。 | 梨园中路车辆查询在等待后仍返回「操作频繁」，任务按策略暂停，西门绿洲在该次续跑中未继续请求。两处车辆时长仍待平台恢复后核验。 |
+| 2026-12-03，v1.2.1 | 限流复测记录了 1 次目录查询、1 次通道查询和 2 次车辆分页请求。随后的冷却期内续跑为 0 次 HTTP/API 请求。 | 属于单会话的限流场景，平台 SQL、缓存命中和多人负载未测。 |
+| 2026-12-03，v1.1.4 | 利民只读复查 37 个地块。16 个匹配、20 个无结果、1 个候选方位不符。耗时 13.6 秒，159 次 HTTP、38 次 API，API 峰值并发为 5。 | 本次覆盖查询和匹配阶段。结果取决于当时账号的可见范围。 |
+| 2026-12-02，v1.0.6 | 从 GitHub 的 `a570c9b` 全新克隆，重装 Python 和 npm 依赖，从空 Chromium 缓存构建。开发版、便携版和包内 Chromium 通过隔离启动。 | 历史构建证据，覆盖离线启动。 |
 
 ## 发布和复核
 
 1. 依据发布范围更新 `desktop/package.json` 和 `desktop/package-lock.json` 的根版本，保证标签、EXE 产品版本和说明一致。保持文件名 `ANPING.exe`。
 2. 在 `desktop` 运行 `build.ps1`，或顺序准备 `browser`、`worker` 和 `portable`。既有版本仍在使用时，用 `npm run dist -- --config.directories.output=dist/vX.Y.Z` 打到独立目录。执行上面的离线检查，并用 `Get-FileHash -Algorithm SHA256` 取校验值。
-3. 本地核对变更范围和 `git diff --check`，按用户指定分支提交和推送。用 `git ls-remote origin refs/heads/main` 核对远端提交号及文档。
+3. 本地核对变更范围和 `git diff --check`，按用户授权的分支提交和推送。用 `git ls-remote origin refs/heads/main` 核对远端提交号，再读该提交中的文档。若使用已授权的 GitHub 连接提交，发布前核对远端代码树与本地验收代码树一致。
 4. 需要发版时，创建 `vX.Y.Z` 标签和 GitHub Release，并上传单独的 `ANPING.exe`。核验标签指向、附件大小、SHA-256 与下载链接，并更新 README 中公开便携版本。分别记录代码推送、真实运行验收及发布结果。
