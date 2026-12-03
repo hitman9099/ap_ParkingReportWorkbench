@@ -4,6 +4,7 @@ contextBridge.exposeInMainWorld("parking", {
   bootstrap: () => ipcRenderer.invoke("parking:bootstrap"),
   newExport: () => ipcRenderer.invoke("parking:new-export"),
   pickLedger: () => ipcRenderer.invoke("parking:pick-ledger"),
+  pickRent: () => ipcRenderer.invoke("parking:pick-ledger", "rent"),
   pickOutput: () => ipcRenderer.invoke("parking:pick-output"),
   verify: () => ipcRenderer.invoke("parking:verify"),
   start: (request) => ipcRenderer.invoke("parking:start", request),

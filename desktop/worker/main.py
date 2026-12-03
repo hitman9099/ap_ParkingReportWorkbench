@@ -53,8 +53,9 @@ ALIASES = (
     ("焦王庄消防站北", "焦王庄消防站北停车场", "112966", "焦王庄消防站北"),
     ("滨惠南三街停车场", "滨惠南三街路外停车场", "113757", "滨惠南三街"),
     ("北京市通州区青少年活动中心停车场", "通州区青少年活动中心停车场", "112825", "青少年活动中心"),
+    ("通州区临河里路方恒东景路外停车场", "通州区方恒东景路外停车场", "101378", "方恒东景"),
 )
-CONFIRMED_ISSUES = {"missing", "ambiguous", "no_channels", "export_failed", "validation_failed"}
+CONFIRMED_ISSUES = {"missing", "ambiguous", "lookup_failed", "no_channels", "export_failed", "validation_failed"}
 RUN_ERRORS = (*TASK_ERRORS, BadZipFile, LoginRequiredError, TypeError, KeyError)
 SECRET_FIELD = re.compile(
     r"(?i)\b(?:authorization|(?:set[-_ ]?)?cookie|(?:access[-_ ]?|refresh[-_ ]?)?token|"
@@ -225,9 +226,9 @@ def verify(events, profile, browser, interactive):
                 return 3
             events.send("auth", status="verifying", message="请在弹出的浏览器中输入账号密码并完成人工验证。")
             snapshot = capture_interactive(profile, browser)
-            with open_session(profile, browser, snapshot) as (_, page):
+            with open_session(profile, browser, snapshot) as (context, page):
                 require_verified(page)
-            save_snapshot(profile, snapshot)
+                save_snapshot(profile, capture_session(context, page))
         events.send("auth", status="verified", message="浏览器账号验证通过。")
         return 0
 
@@ -248,6 +249,17 @@ def load_request(path):
     ledger = Path(content["ledger"]).resolve(strict=True)
     if not ledger.is_file() or ledger.suffix.lower() != ".xlsx":
         raise ValueError("请选择 .xlsx 台账。")
+    business = content.get("business", "operated")
+    if business not in ("operated", "unfilled"):
+        raise ValueError("请选择有效的导出业务。")
+    rent = None
+    if business == "unfilled":
+        rent_value = content.get("rent")
+        if not isinstance(rent_value, str) or not rent_value:
+            raise ValueError("请选择对应统计期间的 .xlsx 月租明细。")
+        rent = Path(rent_value).resolve()
+        if not rent.is_file() or rent.suffix.lower() != ".xlsx" or rent.name.startswith("~$") or rent == ledger:
+            raise ValueError("请选择与停车台账不同的 .xlsx 月租明细。")
     folder = Path(content["outputDir"]).resolve(strict=True)
     if not folder.is_dir():
         raise ValueError("输出文件夹不存在。")
@@ -255,7 +267,7 @@ def load_request(path):
     cancel = Path(content.get("cancelFile") or (folder / ".cancel")).resolve()
     if cancel.parent != folder:
         raise ValueError("取消标记必须在当前任务文件夹。")
-    return ledger, folder, profile, start, end, workers, find_browser(content.get("browser")), cancel
+    return ledger, folder, profile, start, end, workers, find_browser(content.get("browser")), cancel, business, rent
 
 
 def check_cancelled(marker):
@@ -263,9 +275,13 @@ def check_cancelled(marker):
         raise Cancelled("导出已取消。已保存的数据可用于续跑。")
 
 
+def needs_billing(entry):
+    return "billing" in entry and entry["billing"].get("state") != "verified"
+
+
 def manifest_counts(entries):
     channels = [lane for entry in entries for lane in entry.get("channels", []) if lane["state"] in COMPLETE]
-    return dict(completed=sum(entry["state"] in COMPLETE for entry in entries), total=len(entries),
+    return dict(completed=sum(entry["state"] in COMPLETE and not needs_billing(entry) for entry in entries), total=len(entries),
                 records=sum(lane.get("expected_rows", 0) for lane in channels), channels=len(channels))
 
 
@@ -273,12 +289,17 @@ def manifest_issues(entries, *, confirmed_only=False):
     issues = []
     for entry in entries:
         state = entry["state"]
+        bill = entry.get("billing", {})
+        if bill.get("state") == "failed" or (not confirmed_only and state in COMPLETE and needs_billing(entry)):
+            issues.append({"name": entry["source_name"], "state": "billing_failed",
+                           "reason": bill.get("note") or "尚未完成临停账单核验。"})
         if state in COMPLETE or (confirmed_only and state not in CONFIRMED_ISSUES):
             continue
         detail = {
             "matched": "已匹配平台项目，尚未完成导出。",
             "missing": "当前账号的项目目录中未找到可唯一确认的项目。",
             "ambiguous": "项目匹配待确认，请核对地块名称和项目编码。",
+            "lookup_failed": "项目查询失败，尚未取得可核对的结果。",
             "no_channels": "平台未提供可选的入场通道。",
             "unattempted": "尚未检查项目目录。",
             "validation_failed": "车场报表未通过通道汇总核验。",
@@ -306,7 +327,12 @@ def merge_progress(resolved, previous, args):
     for index, (current, old) in enumerate(zip(merged, previous, strict=True)):
         channels = old.get("channels", [])
         code = old["project_code"]
-        if current["state"] not in {"missing", "ambiguous"} or old["state"] not in COMPLETE or not code or code in claimed:
+        if getattr(args, "business", "operated") == "unfilled":
+            same_project = code and code == current["project_code"] and old["matched_name"] == current["matched_name"]
+            current["billing"] = deepcopy(old["billing"]) if same_project and "billing" in old else {"state": "pending"}
+        if (current["state"] not in {"missing", "ambiguous", "lookup_failed"} or current.get("match_conflict")
+                or old["state"] not in COMPLETE
+                or not code or code in claimed):
             continue
         if not channels or any(lane["state"] not in COMPLETE or
                                (lane.get("file") and not (run_folder / lane["file"]).resolve().is_relative_to(raw_folder))
@@ -342,21 +368,39 @@ def process_queue(events, queue, entries, args, manifest, page, marker, manifest
 
         def checkpoint(phase="export"):
             with manifest_lock:
-                previous_state = entries[index]["state"]
+                previous = entries[index]
+                previous_state = previous["state"]
                 entries[index] = deepcopy(entry)
                 save_manifest(manifest, entries, scope(args))
-                if previous_state != entry["state"] and {previous_state, entry["state"]} & CONFIRMED_ISSUES:
+                billing_changed = previous.get("billing") != entry.get("billing")
+                if billing_changed or (previous_state != entry["state"] and {previous_state, entry["state"]} & CONFIRMED_ISSUES):
                     events.send("issues", issues=manifest_issues(entries, confirmed_only=True))
+                message = {"billing": "正在查询并核验临停交易金额。", "export": "正在核对通道导出。"}.get(phase, "正在查找车场。")
                 events.send("progress", phase=phase, current=entry["source_name"],
-                            message="正在核对通道导出。" if phase == "export" else "正在查找车场。",
-                            **manifest_counts(entries))
+                            message=message, **manifest_counts(entries))
             check_cancelled(marker)
 
         with activity.park() if activity else nullcontext():
             try:
                 checkpoint("search")
                 popup = open_park_with_retry(events, page, entry, marker)
-                process_park(popup, entry, args, checkpoint)
+                if needs_billing(entry):
+                    from billing import read_temporary_amount
+
+                    checkpoint("billing")
+                    try:
+                        bill = read_temporary_amount(popup, entry["matched_name"], args.start, args.end,
+                                                     lambda: check_cancelled(marker))
+                        entry["billing"] = bill
+                        events.send("log", level="info", message=f"{entry['source_name']} · "
+                                    f"电子支付账单已核验 {bill['rows']} 条，其中临停 {bill['temporary_rows']} 条。")
+                    except TASK_ERRORS as error:
+                        detail = reason(error)
+                        entry["billing"] = {"state": "failed", "note": detail}
+                        events.send("log", level="warning", message=f"{entry['source_name']} · 临停账单待核对。{detail}")
+                    checkpoint("billing")
+                if entry["state"] not in COMPLETE:
+                    process_park(popup, entry, args, checkpoint)
                 consecutive_errors = 0
             except TASK_ERRORS as error:
                 detail = reason(error)
@@ -364,7 +408,10 @@ def process_queue(events, queue, entries, args, manifest, page, marker, manifest
                 for lane in entry.get("channels", []):
                     if lane["state"] == "export_failed" and lane.get("note") == original_note:
                         lane["note"] = detail
-                entry.update(state="export_failed", note=detail)
+                if entry["state"] in COMPLETE:
+                    entry["billing"] = {"state": "failed", "note": detail}
+                else:
+                    entry.update(state="export_failed", note=detail)
                 events.send("log", level="warning", message=f"{entry['source_name']} · {entry['note']}")
                 checkpoint()
                 consecutive_errors += 1
@@ -392,13 +439,18 @@ def export_with_sessions(events, profile, browser, entries, args, manifest, work
         snapshot = capture_session(context, page)
         save_snapshot(profile, snapshot)
         names = [entry["source_name"] for entry in entries]
-        resolved = resolve_roster(page, names, known_aliases=project_aliases(names))
+        aliases = project_aliases(names)
+        for entry in entries:
+            if entry["state"] in COMPLETE and entry.get("project_code") and entry.get("matched_name"):
+                aliases.setdefault(entry["source_name"], entry)
+        resolved = resolve_roster(page, names, known_aliases=aliases, project_codes=args.project_codes,
+                                  check_cancelled=lambda: check_cancelled(marker))
         entries[:] = merge_progress(resolved, entries, args)
         save_manifest(manifest, entries, scope(args))
         events.send("issues", issues=manifest_issues(entries, confirmed_only=True))
         queue = Queue()
         for index, entry in enumerate(entries):
-            if entry["state"] == "matched":
+            if entry["state"] == "matched" or (entry["state"] in COMPLETE and needs_billing(entry)):
                 queue.put((index, deepcopy(entry)))
             elif entry["state"] not in COMPLETE:
                 events.send("log", level="warning", message=f"{entry['source_name']} · {entry['note']}")
@@ -514,11 +566,11 @@ def finish_message(status, result, run_issue):
 
 
 def run(events, request_path):
-    from ledger import read_ledger, write_ledger
+    from ledger import read_ledger, read_rent, write_ledger
 
-    source, folder, profile, start, end, workers, browser, marker = load_request(request_path)
+    source, folder, profile, start, end, workers, browser, marker, business, rent_path = load_request(request_path)
     run_started = monotonic()
-    args = SimpleNamespace(start=start, end=end, status=None, new_export=False,
+    args = SimpleNamespace(start=start, end=end, status=None, new_export=False, business=business,
                            output_dir=folder / "原始报表", pending_dir=folder / ".pending")
     manifest = folder / "入场通道导出进度.json"
     with exclusive_output(folder):
@@ -528,14 +580,24 @@ def run(events, request_path):
         measures = None
         metrics_path = None
         run_issues = []
+        field_issues = []
         status = "partial"
         stage, issue_state = "读取台账", "task_failed"
         try:
-            names = list(read_ledger(source).names)
+            roster = read_ledger(source, unfilled=business == "unfilled")
+            names = roster.names
+            args.project_codes = {site.name: site.project_code for site in roster.sites if site.project_code}
             if not names:
                 raise ValueError("台账未提供可查询的地块名称。")
+            rents = None
+            if rent_path is not None:
+                stage = "读取月租明细"
+                rents = read_rent(rent_path, names)
             stage = "载入任务进度"
             entries = load_progress(manifest, names, args)
+            if rents is not None:
+                for entry in entries:
+                    entry.setdefault("billing", {"state": "pending"})
             save_manifest(manifest, entries, scope(args))
             manifest_ready = True
             stage, issue_state = "平台导出", "export_failed"
@@ -565,9 +627,12 @@ def run(events, request_path):
                 status = "cancelled"
             else:
                 stage, issue_state = "台账生成", "ledger_failed"
-                summary = write_ledger(source, report, ledger_path, start, end)
+                bills = {entry["source_name"]: entry.get("billing", {}) for entry in entries} if rents is not None else None
+                summary = write_ledger(source, report, ledger_path, start, end, rents=rents, bills=bills)
+                field_issues = [item for item in summary.get("unfilled_issues", []) if item["state"] != "billing_failed"]
                 result.update(ledgerPath=str(ledger_path), **({"ledgerSummary": summary} if isinstance(summary, dict) else {}))
-                if not run_issues and not measures["failed_channels"] and all(entry["state"] in COMPLETE for entry in entries):
+                if (not run_issues and not field_issues and not measures["failed_channels"]
+                        and all(entry["state"] in COMPLETE and not needs_billing(entry) for entry in entries)):
                     status = "complete"
                 elif not measures["validated_channels"] and all(entry["state"] not in COMPLETE for entry in entries) and any(
                     entry["state"] in {"export_failed", "validation_failed"} for entry in entries
@@ -595,7 +660,7 @@ def run(events, request_path):
         result.update(manifest_counts(entries))
         if measures is not None:
             result.update(records=measures["merged_rows"], channels=measures["validated_channels"])
-        result["issues"] = manifest_issues(entries) + run_issues
+        result["issues"] = run_issues + manifest_issues(entries) + field_issues
         result["message"] = finish_message(status, result, run_issues[-1] if run_issues else None)
         return publish_result(events, folder, status, result, manifest_ready=manifest_ready)
 

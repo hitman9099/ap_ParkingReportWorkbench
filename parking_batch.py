@@ -1,6 +1,7 @@
 """Read the account project catalog and export a parking roster in one hidden session."""
 
 import argparse
+from collections import defaultdict
 from contextlib import contextmanager
 import json
 import msvcrt
@@ -9,11 +10,13 @@ import sys
 from datetime import date
 from pathlib import Path
 from time import monotonic
+from urllib.parse import urlsplit
 
 from patchright.sync_api import Error as BrowserError
+from patchright.sync_api import TimeoutError as BrowserTimeout
 from patchright.sync_api import expect
 
-from parking_batch_match import match_catalog
+from parking_batch_match import conflicting_scope, match_catalog, search_keywords
 from parking_batch_report import build_report
 from parking_export import (
     PROFILE, WORKSPACE, RequestCounts, control, export_park, open_menu,
@@ -129,8 +132,9 @@ def enlarge_pages(page):
 
 
 def read_catalog(page):
-    open_menu(page, "项目管理", "项目管理")
     search = project_control(page)
+    if not search.is_visible():
+        open_menu(page, "项目管理", "项目管理")
     if search.input_value().strip():
         search.fill("")
         query(page)
@@ -138,6 +142,10 @@ def read_catalog(page):
     total = catalog_total(page)
     if total > 10:
         enlarge_pages(page)
+    return read_project_pages(page, total)
+
+
+def read_project_pages(page, total, check_cancelled=None):
     active = page.locator(".el-pagination .el-pager .is-active:visible")
     if active.count() == 1 and active.inner_text().strip() != "1":
         first = page.locator(".el-pagination .el-pager .number:visible").filter(has_text=re.compile(r"^\s*1\s*$"))
@@ -145,6 +153,8 @@ def read_catalog(page):
 
     index = {}
     for _ in range(CATALOG_REQUEST_MAX):
+        if check_cancelled is not None:
+            check_cancelled()
         old_size = len(index)
         index.update((code, name) for name, code in current_projects(page))
         if len(index) == total:
@@ -158,40 +168,141 @@ def read_catalog(page):
     raise ValueError(f"项目列表读到 {len(index)} 个编码，平台显示 {total} 个项目，暂未核对完整。")
 
 
-def match_known_projects(names, catalog, known_aliases):
+def search_projects(page, term, check_cancelled=None):
+    project_control(page).fill(term)
+    query(page)
+    return read_project_pages(page, catalog_total(page), check_cancelled)
+
+
+def project_candidates_label(candidates):
+    ordered = sorted(set(candidates))
+    labels = [f"{name}（{code}）" for name, code in ordered[:4]]
+    return "、".join(labels) + (f"等 {len(ordered)} 个项目" if len(ordered) > 4 else "")
+
+
+def mark_project_conflict(entry, note, *, state="ambiguous"):
+    entry.update(matched_name="", project_code="", match_method="", state=state, note=note, match_conflict=True)
+
+
+def match_known_projects(names, catalog, known_aliases, project_codes=None):
     entries = match_catalog(names, catalog)
-    if not known_aliases:
+    if not known_aliases and not project_codes:
         return entries
-    identities = set(catalog)
-    claimed = {entry["project_code"] for entry in entries if entry["state"] == "matched"}
+    by_code = defaultdict(set)
+    for name, code in catalog:
+        if code:
+            by_code[code].add(name)
+    claimed = defaultdict(list)
     for entry in entries:
-        known = known_aliases.get(entry["source_name"])
-        if entry["state"] != "missing" or not known:
-            continue
-        name, code = known["matched_name"], known["project_code"]
-        if code not in claimed and (name, code) in identities:
-            entry.update({key: known[key] for key in ("matched_name", "project_code", "match_method", "query")})
-            entry.update(state="matched", note="复核了此前确认的平台项目名称和编码。")
-            claimed.add(code)
+        source = entry["source_name"]
+        known = (known_aliases or {}).get(source)
+        explicit_code = (project_codes or {}).get(source)
+        if explicit_code:
+            candidates = by_code.get(explicit_code, set())
+            code_label = f"台账项目编号 {explicit_code}"
+            if not candidates:
+                mark_project_conflict(entry, f"{code_label}未找到。", state="missing")
+            elif len(candidates) != 1:
+                label = project_candidates_label((name, explicit_code) for name in candidates)
+                mark_project_conflict(entry, f"{code_label}对应多个名称，需核对 {label}。")
+            else:
+                name = next(iter(candidates))
+                named_code = entry["project_code"] or (known or {}).get("project_code")
+                if named_code and named_code != explicit_code:
+                    mark_project_conflict(entry, f"{code_label}与地块名称对应的编号 {named_code} 冲突。")
+                elif conflicting_scope(source, name):
+                    mark_project_conflict(entry, f"{code_label}对应「{name}」，方位或场号与台账不符。")
+                else:
+                    entry.update(matched_name=name, project_code=explicit_code, match_method="code",
+                                 query=explicit_code, state="matched", note="")
+        elif entry["state"] in {"missing", "ambiguous"} and known:
+            name, code = known["matched_name"], known["project_code"]
+            if by_code.get(code) == {name}:
+                entry.update(matched_name=name, project_code=code, match_method=known.get("match_method", "keyword"),
+                             query=known.get("query") or code, state="matched",
+                             note="按已确认的别名和项目编号核对。")
+            elif by_code.get(code):
+                label = project_candidates_label((candidate, code) for candidate in by_code[code])
+                mark_project_conflict(entry, f"此前确认的名称为「{name}」，编号 {code} 当前对应 {label}。")
+        if entry["state"] == "matched":
+            entry.pop("candidate_projects", None)
+            claimed[entry["project_code"]].append(entry)
+    for code, competing in claimed.items():
+        if len(competing) > 1:
+            for entry in competing:
+                mark_project_conflict(entry, f"多个台账地块对应同一项目编号 {code}，需核对地块和编号。")
     return entries
 
 
-def resolve_roster(page, names, *, known_aliases=None):
+def resolve_roster(page, names, *, known_aliases=None, project_codes=None, check_cancelled=None):
     catalog = read_catalog(page)
-    first = match_known_projects(names, catalog, known_aliases)
+    references = {name: alias["project_code"] for name, alias in (known_aliases or {}).items()}
+    references.update(project_codes or {})
+    first = match_known_projects(names, catalog, known_aliases, project_codes)
+    cache, attempted = {}, {}
+    discovered = dict.fromkeys(catalog)
     for entry in first:
-        if entry["state"] != "missing":
+        if entry["state"] == "matched":
             continue
-        for term in dict.fromkeys((entry["source_name"], entry["query"])):
-            project_control(page).fill(term)
-            query(page)
-            hits = current_projects(page)
-            if len(hits) != catalog_total(page):
-                continue
-            catalog.extend(hits)
-            if match_catalog([entry["source_name"]], hits)[0]["state"] != "missing":
-                break
-    return match_known_projects(names, catalog, known_aliases)
+        name = entry["source_name"]
+        code = references.get(name)
+        attempts = {}
+        for term in dict.fromkeys(filter(None, (code, *search_keywords(name)))):
+            if check_cancelled is not None:
+                check_cancelled()
+            if term not in cache:
+                try:
+                    hits = search_projects(page, term, check_cancelled)
+                    cache[term] = (hits, "")
+                    discovered.update(dict.fromkeys(hits))
+                except (BrowserError, ValueError) as error:
+                    if page.is_closed():
+                        raise
+                    route = urlsplit(page.url)
+                    if route.fragment.startswith("/login") or route.path.startswith("/login"):
+                        raise LoginRequiredError("复查项目期间平台要求重新验证登录。") from None
+                    detail = "平台响应超时" if isinstance(error, BrowserTimeout) else "项目查询结果未能通过核对"
+                    cache[term] = ([], detail)
+            attempts[term] = cache[term]
+            if term == code and cache[term][0]:
+                by_number = match_known_projects([name], cache[term][0], known_aliases, project_codes)
+                if by_number[0]["state"] == "matched":
+                    break
+        attempted[name] = attempts
+    resolved = match_known_projects(names, list(discovered), known_aliases, project_codes)
+    for entry in resolved:
+        attempts = attempted.get(entry["source_name"])
+        if not attempts:
+            continue
+        entry["query"] = "、".join(attempts)
+        if entry["state"] == "matched":
+            continue
+        hits = {item for rows, _ in attempts.values() for item in rows}
+        hits.update(entry.get("candidate_projects", []))
+        errors = [f"「{term}」{detail}" for term, (_, detail) in attempts.items() if detail]
+        detail = [f"已查「{entry['query']}」"]
+        if hits:
+            detail.append("候选为 " + project_candidates_label(hits))
+        if entry.get("match_conflict"):
+            detail.append(entry["note"].rstrip("。"))
+        elif hits:
+            if entry["state"] == "ambiguous":
+                detail.append(entry["note"].rstrip("。"))
+            entry["state"] = "ambiguous"
+            if all(conflicting_scope(entry["source_name"], name) for name, _ in hits):
+                detail.append("候选的方位或场号与台账不符")
+            else:
+                detail.append("候选与地块的对应关系未能确认")
+        elif not errors:
+            detail.append("当前账号查询均返回 0 条")
+            if not references.get(entry["source_name"]):
+                detail.append("没有可核验的已知项目编号")
+        if errors:
+            detail.extend(errors)
+            if not hits and not entry.get("match_conflict"):
+                entry["state"] = "lookup_failed"
+        entry["note"] = "。".join(detail) + "。"
+    return resolved
 
 
 def reuse_completed(resolved, previous):

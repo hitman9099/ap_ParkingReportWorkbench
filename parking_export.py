@@ -85,9 +85,10 @@ def site_action(page, button, timeout_ms=15_000):
 
 
 def open_menu(page, parent, child):
-    item = page.get_by_role("menu").get_by_role("menuitem", name=child, exact=True).first
+    item = page.get_by_role("menuitem", name=child, exact=True).and_(page.locator(".el-menu-item")).first
     if not item.is_visible():
-        page.get_by_role("menuitem", name=re.compile(parent + r"\s*$")).first.click()
+        group = page.get_by_role("menuitem", name=re.compile(re.escape(parent) + r"\s*$")).and_(page.locator(".el-sub-menu"))
+        group.first.locator(":scope > .el-sub-menu__title").click()
     item.click()
 
 

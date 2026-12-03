@@ -35,6 +35,7 @@ MATCH_LABELS = {
 STATE_LABELS = {
     "not_found": "未找到", "missing": "未找到", "unmatched": "未找到", "无匹配": "未找到",
     "ambiguous": "候选待核对", "multiple": "候选待核对", "有歧义": "候选待核对",
+    "lookup_failed": "项目查询失败",
     "unattempted": "未查询", "not_attempted": "未查询", "unsearched": "未查询",
     "matched": "已匹配待导出", "found": "已匹配待导出", "resolved": "已匹配待导出",
     "empty": "查询为零", "zero": "查询为零", "no_records": "查询为零",
@@ -42,7 +43,7 @@ STATE_LABELS = {
     "pending": "待处理", "exporting": "待下载", "exported": "已导出待核对",
     "downloaded": "已下载待核对", "verified": "已下载待核对", "ok": "已下载待核对",
 }
-UNRESOLVED = {"未找到", "候选待核对", "未查询"}
+UNRESOLVED = {"未找到", "候选待核对", "未查询", "项目查询失败"}
 HEADER_FILL = PatternFill("solid", fgColor="18364B")
 HEADER_FONT = Font(name="微软雅黑", color="FFFFFF", bold=True)
 TITLE_FONT = Font(name="微软雅黑", color="18364B", bold=True, size=17)

@@ -10,6 +10,10 @@ from time import monotonic
 from urllib.parse import urlsplit
 
 from patchright.sync_api import Error as BrowserError
+from patchright.sync_api import expect
+
+from parking_batch import project_control
+from parking_export import open_menu, site_request
 
 from parking_scrapling_session import (
     LOGIN_BUTTON,
@@ -92,6 +96,34 @@ def require_verified(page):
     check_platform_origin(page)
     if not menu.first.is_visible():
         raise LoginRequiredError("登录已失效，请在客户端重新验证。")
+    try:
+        with page.expect_response(
+            lambda reply: site_request(reply.request)
+            and urlsplit(reply.url).path.rstrip("/").endswith("/cpy/parkInfo/list"),
+            timeout=15_000,
+        ) as pending:
+            if project_control(page).is_visible():
+                page.get_by_role("button", name="查询", exact=True).filter(visible=True).click()
+            else:
+                open_menu(page, "项目管理", "项目管理")
+        reply = pending.value
+    except BrowserError:
+        if not page.is_closed() and (urlsplit(page.url).fragment.startswith("/login") or login.first.is_visible()):
+            raise LoginRequiredError("平台已拒绝保存的登录会话，请重新验证。") from None
+        raise
+    if reply.status == 401:
+        raise LoginRequiredError("平台已拒绝保存的登录会话，请重新验证。")
+    try:
+        body = reply.json()
+    except (BrowserError, ValueError):
+        body = {}
+    code = str(body.get("code")) if isinstance(body, dict) else ""
+    if code in ("401", "1102"):
+        raise LoginRequiredError("平台已拒绝保存的登录会话，请重新验证。")
+    if not reply.ok or code != "0":
+        raise ValueError("项目目录验证未通过，请核对账号的项目管理权限或平台状态。")
+    project_control(page).wait_for(state="visible", timeout=12_000)
+    expect(page.locator(".el-loading-mask:visible")).to_have_count(0, timeout=12_000)
 
 
 def capture_session(context, page):
@@ -125,11 +157,18 @@ def capture_interactive(profile, browser):
         deadline = monotonic() + MANUAL_LOGIN_TIMEOUT_MS / 1000
         menu = project_menu(page)
         try:
-            while not menu.first.is_visible() and monotonic() < deadline:
+            while monotonic() < deadline:
+                if menu.first.is_visible():
+                    try:
+                        require_verified(page)
+                    except LoginRequiredError:
+                        # A restored page can show the menu briefly before the site redirects to login.
+                        page.get_by_role("button", name=LOGIN_BUTTON).first.wait_for(state="visible", timeout=12_000)
+                    else:
+                        return capture_session(context, page)
                 page.wait_for_timeout(700)
         except BrowserError:
-            raise LoginRequiredError("授权窗口已关闭，登录尚未验证。") from None
-        if not menu.first.is_visible():
-            raise LoginRequiredError("等待浏览器验证超时，请重新验证。")
-        check_platform_origin(page)
-        return capture_session(context, page)
+            if page.is_closed():
+                raise LoginRequiredError("授权窗口已关闭，登录尚未验证。") from None
+            raise
+        raise LoginRequiredError("等待浏览器验证超时，请重新验证。")

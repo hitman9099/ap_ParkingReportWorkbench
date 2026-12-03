@@ -156,14 +156,23 @@ function readManifest(item) {
   try {
     const data = JSON.parse(fs.readFileSync(path.join(item.outputDir, "入场通道导出进度.json"), "utf8"));
     if (data.scope?.start === item.start && data.scope?.end === item.end && data.scope?.status === null
-        && data.scope?.entry_channel === "each_selectable" && Array.isArray(data.entries)) return data.entries;
+        && data.scope?.entry_channel === "each_selectable" && Array.isArray(data.entries)
+        && (data.scope.business || "operated") === (item.business || "operated")) return data.entries;
   } catch { /* an interrupted run may not yet have written a manifest */ }
   return null;
 }
 
 function manifestIssues(entries) {
-  return resultIssues(entries.filter((item) => item && !["exported", "empty"].includes(item.state))
-    .map((item) => ({name: item.source_name, state: item.state, reason: item.note})));
+  return resultIssues(entries.filter(Boolean).flatMap((item) => {
+    const issues = [];
+    if (!["exported", "empty"].includes(item.state)) {
+      issues.push({ name: item.source_name, state: item.state, reason: item.note });
+    }
+    if (item.billing?.state === "failed") {
+      issues.push({ name: item.source_name, state: "billing_failed", reason: item.billing.note });
+    }
+    return issues;
+  }));
 }
 
 function applyResult(target, event) {
@@ -218,7 +227,9 @@ function recoverHistoryItem(item) {
     .filter((channel) => channel?.state === "exported");
   const records = channels.reduce((count, channel) => count + (Number.isInteger(channel.expected_rows)
     && channel.expected_rows >= 0 ? channel.expected_rows : 0), 0);
-  return { ...item, total: entries.length, completed: entries.length - issues.length, channels: channels.length,
+  const completed = entries.filter((entry) => ["exported", "empty"].includes(entry?.state)
+    && (item.business !== "unfilled" || entry.billing?.state === "verified")).length;
+  return { ...item, total: entries.length, completed, channels: channels.length,
     records, issues, resumable: item.resumable !== false };
 }
 
@@ -228,20 +239,29 @@ function isDate(value) {
   return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
 }
 
+function validateWorkbook(file, label) {
+  if (typeof file !== "string" || !path.isAbsolute(file)
+      || path.extname(file).toLowerCase() !== ".xlsx" || path.basename(file).startsWith("~$")) {
+    throw new Error("请选择有效的" + label + "（.xlsx）。");
+  }
+  if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile()) throw new Error("找不到所选" + label + "。");
+  return path.resolve(file);
+}
+
 function validateRequest(request) {
   if (!request || !isDate(request.start) || !isDate(request.end) || request.start > request.end) {
     throw new Error("请选择有效的起止日期，开始日期不能晚于结束日期。");
   }
-  if (typeof request.ledger !== "string" || !path.isAbsolute(request.ledger)
-      || path.extname(request.ledger).toLowerCase() !== ".xlsx" || path.basename(request.ledger).startsWith("~$")) {
-    throw new Error("请选择有效的 Excel 台账（.xlsx）。");
-  }
-  if (!fs.statSync(request.ledger, { throwIfNoEntry: false })?.isFile()) throw new Error("找不到所选台账。");
+  const business = request.business ?? "operated";
+  if (!["operated", "unfilled"].includes(business)) throw new Error("请选择有效的导出业务。");
+  const ledger = validateWorkbook(request.ledger, "停车台账");
+  const rent = business === "unfilled" ? validateWorkbook(request.rent, "月租明细") : "";
+  if (rent.toLowerCase() === ledger.toLowerCase()) throw new Error("停车台账与月租明细须为两个文件。");
   if (typeof request.outputDir !== "string" || !path.isAbsolute(request.outputDir)) {
     throw new Error("请选择有效的输出目录。");
   }
   if (![1, 2, 3, 4].includes(request.workers)) throw new Error("并行车场数须为 1 至 4。");
-  return { ledger: path.resolve(request.ledger), start: request.start, end: request.end,
+  return { business, ledger, rent, start: request.start, end: request.end,
     outputDir: path.resolve(request.outputDir), workers: request.workers };
 }
 
@@ -400,7 +420,8 @@ function launchJob(input, prior = null) {
       if (request.outputDir === defaultOutput) delete config.outputDir;
     }
     job = {
-      id, runId: randomUUID(), createdAt: prior?.createdAt || new Date().toISOString(), ledger: request.ledger,
+      id, runId: randomUUID(), createdAt: prior?.createdAt || new Date().toISOString(),
+      business: request.business, ledger: request.ledger, rent: request.rent,
       start: request.start, end: request.end, workers: request.workers, outputDir: folder,
       status: "running", message: prior ? "正在从原任务目录继续，仅处理未完成项。" : "正在读取台账地块名单。",
       completed: prior?.completed || 0, total: prior?.total || 0, records: prior?.records || 0,
@@ -424,9 +445,10 @@ function registerIPC() {
     job = null;
     return fullState();
   });
-  safeIPC("pick-ledger", async () => {
-    const result = await dialog.showOpenDialog(appWindow, { title: "选择停车台账",
-      properties: ["openFile"], filters: [{ name: "Excel 台账", extensions: ["xlsx"] }] });
+  safeIPC("pick-ledger", async (kind) => {
+    const title = kind === "rent" ? "选择月租明细" : "选择停车台账";
+    const result = await dialog.showOpenDialog(appWindow, { title,
+      properties: ["openFile"], filters: [{ name: "Excel 工作簿", extensions: ["xlsx"] }] });
     return result.canceled ? null : result.filePaths[0];
   });
   safeIPC("pick-output", async () => {
@@ -465,7 +487,7 @@ function registerIPC() {
     if (prior.status === "complete" || !prior.resumable || !path.isAbsolute(prior.outputDir)) {
       throw new Error("这个任务当前没有可续跑的项目。");
     }
-    return launchJob({ ledger: prior.ledger, start: prior.start, end: prior.end,
+    return launchJob({ business: prior.business, ledger: prior.ledger, rent: prior.rent, start: prior.start, end: prior.end,
       outputDir: path.dirname(prior.outputDir), workers: prior.workers || 1 }, prior);
   });
   safeIPC("cancel", () => {

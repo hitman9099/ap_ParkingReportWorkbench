@@ -4,6 +4,7 @@ from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from math import isfinite
 from pathlib import Path
 from posixpath import join, normpath
@@ -21,12 +22,25 @@ from openpyxl.utils import get_column_letter, range_boundaries
 from openpyxl.utils.datetime import to_excel
 from openpyxl.workbook.properties import CalcProperties
 
+from parking_batch_match import match_catalog
+
 
 REVIEW_SHEETS = ("车场查找与导出", "最终汇总")
 NAME_HEADER = "地块名称"
 HOURS_HEADER = "月总停车时长(小时)"
 HOURS_FORMAT = "#,##0.00"
 COUNT_FORMAT = "#,##0"
+AVERAGE_HEADER = "平均每日停车量(辆)"
+RENT_COUNT_HEADER = "月租车辆数(辆,参考)"
+UTILIZATION_HEADER = "泊位利用率"
+SATURATION_HEADER = "是否出现过饱和情况"
+ACTUAL_HEADER = "实际月收入(元)"
+BUDGET_HEADER = "预算月收入(元)"
+SPACES_HEADER = "规划车位数"
+UNFILLED_HEADERS = (AVERAGE_HEADER, RENT_COUNT_HEADER, UTILIZATION_HEADER, SATURATION_HEADER,
+                    ACTUAL_HEADER, BUDGET_HEADER, SPACES_HEADER)
+RENT_HEADERS = (NAME_HEADER, "人数(人)", "金额(元)")
+CENT = Decimal("0.01")
 TITLE_FONT = Font(name="微软雅黑", color="18364B", bold=True, size=16)
 HEADER_FONT = Font(name="微软雅黑", color="FFFFFF", bold=True)
 HEADER_FILL = PatternFill("solid", fgColor="18364B")
@@ -53,6 +67,7 @@ COORD = r"\$?[A-Z]{1,3}\$?[1-9][0-9]{0,6}"
 class LedgerSite:
     row: int
     name: str
+    project_code: str = ""
 
 
 @dataclass(frozen=True)
@@ -125,14 +140,17 @@ def _locate_sheet(workbook):
 
 def _spec(workbook):
     sheet, header_row, name_column, duration_column = _locate_sheet(workbook)
+    header = next(sheet.iter_rows(min_row=header_row, max_row=header_row, values_only=True))
+    code_columns = [index for index, value in enumerate(header) if _header(value) in {"项目编号", "项目编码"}]
+    last_column = max([name_column, *(index + 1 for index in code_columns)])
     sites = []
     totals = []
     names = set()
-    for row, values in enumerate(sheet.iter_rows(min_row=header_row+1, max_col=name_column, values_only=True), header_row+1):
-        if any(TOTAL_RE.fullmatch(_text(value)) for value in values):
+    for row, values in enumerate(sheet.iter_rows(min_row=header_row+1, max_col=last_column, values_only=True), header_row+1):
+        if any(TOTAL_RE.fullmatch(_text(value)) for value in values[:name_column]):
             totals.append(row)
             continue
-        value = values[-1]
+        value = values[name_column - 1]
         name = _text(value)
         if not name or name == NAME_HEADER or name.startswith(("说明：", "备注：", "口径说明：")):
             continue
@@ -142,20 +160,100 @@ def _spec(workbook):
         if canonical in names:
             raise ValueError(f"台账第 {row} 行地块名称重复，请合并或改用唯一名称。")
         names.add(canonical)
-        sites.append(LedgerSite(row, name))
+        codes = {_header(int(value) if isinstance(value, float) and value.is_integer() else value)
+                 for index in code_columns if (value := values[index]) is not None}
+        codes.difference_update({"", "-", "无", "待补"})
+        if len(codes) > 1:
+            raise ValueError(f"台账第 {row} 行的项目编号与项目编码不一致。")
+        sites.append(LedgerSite(row, name, next(iter(codes), "")))
     if not sites:
         raise ValueError("台账地块名称列中没有停车场。")
     return LedgerSpec(sheet.title, header_row, name_column, duration_column, tuple(sites), tuple(totals))
 
 
-def read_ledger(path):
+def _unfilled_columns(values):
+    headers = [_header(value) for value in values]
+    issues = [field for field in UNFILLED_HEADERS if headers.count(field) != 1]
+    if issues:
+        raise ValueError("未填台账缺少唯一表头：" + "、".join(issues))
+    return {field: headers.index(field) + 1 for field in UNFILLED_HEADERS}
+
+
+def read_ledger(path, *, unfilled=False):
     """Find the authoritative roster in a single Excel input sheet."""
     path = Path(path)
     if path.suffix.lower() != ".xlsx" or not path.is_file():
         raise ValueError("请选择有效的 .xlsx 台账文件。")
     workbook = load_workbook(path, read_only=True, data_only=True)
     try:
-        return _spec(workbook)
+        spec = _spec(workbook)
+        if unfilled:
+            values = next(workbook[spec.sheet_name].iter_rows(min_row=spec.header_row, max_row=spec.header_row,
+                                                             values_only=True))
+            _unfilled_columns(values)
+        return spec
+    finally:
+        workbook.close()
+
+
+def decimal_value(value, *, currency=False):
+    if not isinstance(value, (int, float, Decimal, str)) or isinstance(value, bool):
+        return None
+    raw = normalize("NFKC", str(value)).strip()
+    if currency:
+        raw = raw.removeprefix("¥").strip()
+    if not re.fullmatch(r"[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?", raw):
+        return None
+    try:
+        return Decimal(raw.replace(",", ""))
+    except InvalidOperation:
+        return None
+
+
+def read_rent(path, names):
+    """Match one monthly rent row to one ledger site, using the same name rules as project lookup."""
+    workbook = load_workbook(path, read_only=True, data_only=True)
+    try:
+        candidates = []
+        for sheet in workbook.worksheets:
+            if sheet.sheet_state != "visible":
+                continue
+            for row, values in enumerate(sheet.iter_rows(max_row=min(sheet.max_row or 100, 100), values_only=True), 1):
+                headers = [_header(value) for value in values]
+                if all(header in headers for header in RENT_HEADERS):
+                    if any(headers.count(field) != 1 for field in RENT_HEADERS):
+                        raise ValueError("月租明细存在重复的地块、人数或金额表头。")
+                    candidates.append((sheet, row, tuple(headers.index(field) for field in RENT_HEADERS)))
+                    break
+        if len(candidates) != 1:
+            raise ValueError("月租明细须包含唯一一张有地块名称、人数（人）和金额（元）的可见工作表。")
+        sheet, header_row, (name_column, count_column, amount_column) = candidates[0]
+        rows = {}
+        for row, values in enumerate(sheet.iter_rows(min_row=header_row + 1, values_only=True), header_row + 1):
+            name = _text(values[name_column])
+            if not name or TOTAL_RE.fullmatch(name) or name.startswith(("说明：", "备注：")):
+                continue
+            people = decimal_value(values[count_column])
+            amount = decimal_value(values[amount_column], currency=True)
+            rows[str(row)] = (name, int(people) if people is not None and people >= 0
+                              and people == people.to_integral_value() else None,
+                              amount if amount is not None and amount >= 0 else None)
+        if not rows:
+            raise ValueError("月租明细的地块名称列没有数据。")
+        matches = match_catalog(names, [(record[0], row) for row, record in rows.items()])
+        result = {}
+        for match in matches:
+            name = match["source_name"]
+            row = match["project_code"]
+            if match["state"] != "matched":
+                note = "月租明细有多个对应候选，需核对地块名称。" if match["state"] == "ambiguous" else "月租明细没有该地块。"
+                result[name] = (None, None, note)
+                continue
+            _, people, amount = rows[row]
+            fields = [label for label, value in (("人数", people), ("金额", amount)) if value is None]
+            note = f"月租明细第 {row} 行的{'、'.join(fields)}为空或格式无效。" if fields else ""
+            result[name] = (people, amount, note)
+        return result
     finally:
         workbook.close()
 
@@ -216,6 +314,7 @@ def _audit(input_book, start, end):
     positions = _positions(next(rows, ()), AUDIT_COLUMNS, sheet.title)
     audit_rows = []
     expected = {}
+    verified_channels = set()
     names_to_code = {}
     code_to_name = {}
     for row in rows:
@@ -233,8 +332,9 @@ def _audit(input_book, start, end):
             if state == "查询为零" and verified:
                 raise ValueError(f"{site}的零记录通道含有报表明细。")
             key = (site, code, lane, report)
-            if key in expected:
+            if key[:3] in verified_channels:
                 raise ValueError(f"{site}存在重复的通道报表。")
+            verified_channels.add(key[:3])
             expected[key] = (park, verified)
         audit_rows.append((site, method, query, park, code, lane, park_state, state, queried, reported, verified, report, note))
     return audit_rows, expected
@@ -397,6 +497,8 @@ def _render_reviews(workbook, spec, review, start, end, amounts, missing, existi
     for values in review.audit_rows:
         _append(audit, values)
         audit.cell(audit.max_row, 8).fill = GOOD_FILL if values[7] in OK_CHANNELS else WARNING_FILL
+        for column in (3, 13):
+            audit.cell(audit.max_row, column).alignment = Alignment(vertical="center", wrap_text=True)
     audit.freeze_panes = "C4"
     audit.auto_filter.ref = f"A3:M{audit.max_row}"
 
@@ -585,7 +687,88 @@ def _restore_caches(saved, ready, workbook, old_values, changed):
             final.writestr(member, data)
 
 
-def write_ledger(input_path, channel_report_path, output_path, start, end, *, aliases=None):
+def _write_unfilled(sheet, spec, original_sheet, platform_counts, days, rents, bills, put, targets):
+    columns = _unfilled_columns(cell.value for cell in sheet[spec.header_row])
+    issues, income = [], []
+
+    for site in spec.sites:
+        name, row = site.name, site.row
+
+        def problem(state, fields, detail):
+            issues.append({"name": name, "row": row, "state": state, "fields": fields, "reason": detail})
+
+        def fill(field, value, format_code=None):
+            cell = sheet.cell(row, columns[field])
+            if cell.data_type == "f":
+                problem("ledger_field", field, f"{cell.coordinate} 已有公式，保留待核对。")
+                return False
+            put(cell, value, format_code)
+            return True
+
+        utilization = sheet.cell(row, columns[UTILIZATION_HEADER])
+        if utilization.data_type == "f":
+            targets[utilization.coordinate] = (utilization.value, utilization.number_format)
+        else:
+            problem("ledger_field", UTILIZATION_HEADER, f"{utilization.coordinate} 没有现有公式可沿用。")
+
+        if name in platform_counts:
+            records = platform_counts[name]
+            average = records / days
+            if fill(AVERAGE_HEADER, average, HOURS_FORMAT):
+                spaces = decimal_value(original_sheet.cell(row, columns[SPACES_HEADER]).value)
+                if spaces is None or spaces < 0 or spaces != spaces.to_integral_value():
+                    problem("ledger_field", SATURATION_HEADER, "规划车位数缺失或无效。")
+                else:
+                    fill(SATURATION_HEADER, "是" if records > spaces * days else "否")
+
+        people, rent_income, rent_note = rents[name]
+        if rent_note:
+            affected = []
+            if people is None:
+                affected.append(RENT_COUNT_HEADER)
+            if rent_income is None:
+                affected.extend((ACTUAL_HEADER, BUDGET_HEADER))
+            problem("rent_issue", "、".join(affected), rent_note)
+        if people is not None:
+            fill(RENT_COUNT_HEADER, people, COUNT_FORMAT)
+
+        bill = bills.get(name, {})
+        temp_income = decimal_value(bill.get("amount"), currency=True) if bill.get("state") == "verified" else None
+        if temp_income is None:
+            problem("billing_failed", f"{ACTUAL_HEADER}、{BUDGET_HEADER}",
+                    bill.get("note") or "没有已核验的临停账单金额。")
+        if temp_income is not None and rent_income is not None:
+            actual = (temp_income + rent_income).quantize(CENT, rounding=ROUND_HALF_UP)
+            budget = (actual * Decimal("0.8")).quantize(CENT, rounding=ROUND_HALF_UP)
+            if fill(ACTUAL_HEADER, float(actual), HOURS_FORMAT):
+                fill(BUDGET_HEADER, float(budget), HOURS_FORMAT)
+                income.append((temp_income, rent_income, actual))
+    return issues, income
+
+
+def _render_unfilled_review(sheet, issues, income, platform_counts, days):
+    _section(sheet, "日均停车量核对", ("核对项目", "本次结果"), [
+        ("统计天数", days),
+        ("纳入日均核对的地块数", len(platform_counts)),
+        ("纳入日均核对的平台查询总条数", sum(platform_counts.values())),
+    ])
+    _append(sheet, ("统计天数含首尾两天。日均停车量等于已核验的平台查询总条数除以统计天数，入场和出场均计入。",))
+    _append(sheet, ("月总停车时长按已核验出场记录的有效时长累计，换算为小时。",))
+    _append(sheet, ("过饱和沿用台账规则，按未舍入的日均停车量与规划车位数比较。",))
+    _section(sheet, "收入核对", ("核对项目", "本次结果"), [
+        ("已写入实收的地块数", len(income)),
+        ("已写入地块的临停金额（元）", float(sum(row[0] for row in income))),
+        ("已写入地块的月租金额（元）", float(sum(row[1] for row in income))),
+        ("已写入实际月收入（元）", float(sum(row[2] for row in income))),
+    ])
+    for row in range(sheet.max_row - 2, sheet.max_row + 1):
+        sheet.cell(row, 2).number_format = HOURS_FORMAT
+    _append(sheet, ("实收需要两项金额均已核对。缺项地块的收入保留原值，预算按实收的 80% 计算。",))
+    _section(sheet, "未填台账字段异常", ("地块名称", "台账行号", "影响字段", "待核对原因"),
+             [(item["name"], item["row"], item["fields"], item["reason"]) for item in issues])
+
+
+def write_ledger(input_path, channel_report_path, output_path, start, end, *, aliases=None, rents=None, bills=None):
     """Write report hours and diagnostics into a separate, atomically published ledger copy."""
     source, report, output = (Path(path).resolve() for path in (input_path, channel_report_path, output_path))
     if len({source, report, output}) != 3 or output.suffix.lower() != ".xlsx":
@@ -610,20 +793,31 @@ def write_ledger(input_path, channel_report_path, output_path, start, end, *, al
         if set(audit_by_site) - set(requested):
             raise ValueError("报表含当前台账以外的地块，请核对输入文件。")
         missing, amounts, targets, changed = [], {}, {}, set()
+        platform_counts = {}
+
+        def put(cell, value, format_code=None):
+            if cell.value != value:
+                changed.add((spec.sheet_name, cell.row, cell.column))
+            cell.value = value
+            if format_code:
+                cell.number_format = format_code
+            targets[cell.coordinate] = (value, cell.number_format)
+
         for site, source_name in zip(spec.sites, requested, strict=True):
             channels = audit_by_site[source_name]
+            complete = bool(channels) and all(row[7] in OK_CHANNELS for row in channels)
+            if rents is not None and complete:
+                platform_counts[site.name] = sum(row[8] for row in channels)
             target = sheet.cell(site.row, spec.duration_column)
             target.number_format = HOURS_FORMAT
             if target.data_type == "f":
                 missing.append((site.name, site.row, "时长单元格已有公式，保留待核对"))
-            elif not channels or any(row[7] not in OK_CHANNELS for row in channels):
-                missing.append((site.name, site.row, "录入待核对，通道报表未全部通过核验"))
+            elif not complete:
+                notes = dict.fromkeys(row[12] for row in channels if row[7] not in OK_CHANNELS and row[12])
+                missing.append((site.name, site.row, "。".join(notes) or "录入待核对，通道报表未全部通过核验"))
             else:
                 minutes = review.by_site[source_name]["minutes"]
-                if target.value != minutes / 60:
-                    changed.add((spec.sheet_name, site.row, spec.duration_column))
-                target.value = minutes / 60
-                targets[target.coordinate] = target.value
+                put(target, minutes / 60, HOURS_FORMAT)
                 amounts[source_name] = minutes
         for line in spec.total_rows:
             sheet.cell(line, spec.duration_column).number_format = HOURS_FORMAT
@@ -634,6 +828,12 @@ def write_ledger(input_path, channel_report_path, output_path, start, end, *, al
             if duration.data_type == "f" and isinstance(duration.value, str) and subtotal.fullmatch(duration.value):
                 duration.number_format = HOURS_FORMAT
         result = _render_reviews(workbook, spec, review, start, end, amounts, missing, existing_errors)
+        if rents is not None:
+            days = (end - start).days + 1
+            issues, income = _write_unfilled(sheet, spec, original_values[spec.sheet_name], platform_counts,
+                                             days, rents, bills or {}, put, targets)
+            _render_unfilled_review(workbook[REVIEW_SHEETS[1]], issues, income, platform_counts, days)
+            result["unfilled_issues"] = issues
         workbook.calculation = CalcProperties(calcMode="auto", fullCalcOnLoad=True, forceFullCalc=True)
         output.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=output.parent, prefix="parking-ledger-") as staging:
@@ -658,13 +858,17 @@ def _verify_written(path, spec, targets):
         sheet = workbook[spec.sheet_name]
         if not set(REVIEW_SHEETS).issubset(workbook.sheetnames):
             raise ValueError("保存的台账缺少查找与汇总工作表。")
-        for row in sheet.iter_rows(min_row=spec.header_row+1, max_col=spec.duration_column):
-            cell = row[-1]
-            if hasattr(cell, "coordinate") and cell.coordinate in targets:
-                expected = targets.pop(cell.coordinate)
-                if not isfinite(cell.value) or abs(cell.value - expected) > 1e-9 or cell.number_format != HOURS_FORMAT:
-                    raise ValueError(f"台账写入复核失败 {cell.coordinate}。")
+        for row in sheet.iter_rows(min_row=spec.header_row+1):
+            for cell in row:
+                coord = getattr(cell, "coordinate", None)
+                if coord not in targets:
+                    continue
+                expected, format_code = targets.pop(coord)
+                equal = cell.value == expected or (isinstance(expected, float) and isinstance(cell.value, (int, float))
+                                                   and isfinite(cell.value) and abs(cell.value - expected) <= 1e-9)
+                if not equal or cell.number_format != format_code:
+                    raise ValueError(f"台账写入复核失败 {coord}。")
         if targets:
-            raise ValueError("保存的台账缺少预期的时长单元格。")
+            raise ValueError("保存的台账缺少预期的写入单元格。")
     finally:
         workbook.close()

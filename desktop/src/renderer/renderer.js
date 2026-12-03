@@ -13,6 +13,12 @@ const refs = {
   configStatus: byId("config-status"),
   form: byId("export-form"),
   ledger: byId("ledger-path"),
+  rent: byId("rent-path"),
+  rentField: byId("rent-field"),
+  pickRent: byId("pick-rent"),
+  billingSource: byId("billing-source"),
+  unfilledRules: byId("unfilled-rules"),
+  unfilledIncomeRule: byId("unfilled-income-rule"),
   output: byId("output-path"),
   sourceOutput: byId("source-output-path"),
   sourceTaskLabel: byId("source-task-label"),
@@ -49,14 +55,19 @@ const refs = {
   logEmpty: byId("log-empty"),
   logs: byId("log-entries"),
   navWorkspace: byId("nav-workspace"),
+  workPane: byId("work-pane"),
+  navUnfilled: byId("nav-unfilled"),
   navHistory: byId("nav-history"),
   exportView: byId("export-view"),
   historyView: byId("history-view"),
   exportTitle: byId("export-title"),
+  exportDescription: byId("export-description"),
   historyTitle: byId("history-title"),
   newFromHistory: byId("new-from-history"),
   historyCount: byId("history-count"),
   historyEmpty: byId("history-empty"),
+  historyEmptyTitle: byId("history-empty-title"),
+  historyBusiness: byId("history-business"),
   historyWrap: byId("history-table-wrap"),
   historyRows: byId("history-rows"),
   announcer: byId("status-announcer"),
@@ -96,6 +107,7 @@ const issueLabels = {
   missing: "未找到",
   unmatched: "未找到",
   ambiguous: "匹配待确认",
+  lookup_failed: "项目查询失败",
   no_channels: "没有可用通道",
   export_failed: "导出失败",
   failed: "导出失败",
@@ -105,6 +117,9 @@ const issueLabels = {
   task_failed: "任务处理失败",
   report_failed: "通道汇总失败",
   ledger_failed: "台账生成失败",
+  billing_failed: "临停账单待核对",
+  rent_issue: "月租明细待核对",
+  ledger_field: "台账字段待核对",
   artifact_missing: "结果文件不可用",
   pending: "待处理",
   unattempted: "待处理",
@@ -127,6 +142,7 @@ const phaseLabels = {
   exporting: "逐通道导出",
   downloading: "下载通道报表",
   verifying: "核验报表",
+  billing: "核验电子支付账单",
   merge: "合并报表",
   merging: "合并报表",
   reconcile: "核对停车时长",
@@ -155,7 +171,16 @@ let logSignature = null;
 let issueSignature = null;
 let announceSignature = null;
 let displayedRun = null;
+let business = "operated";
 const busy = new Set();
+const businessLabels = {
+  operated: "已运营停车场台账",
+  unfilled: "已运营停车场台账（未填）",
+};
+
+function businessOf(job) {
+  return job?.business === "unfilled" ? "unfilled" : "operated";
+}
 
 function setText(element, value) {
   if (element.textContent !== value) element.textContent = value;
@@ -227,14 +252,27 @@ function showNotice(message = "") {
   setText(refs.notice, detail);
 }
 
-function showView(view) {
+function showView(view, mode = business) {
+  business = mode;
   const history = view === "history";
+  const unfilled = business === "unfilled";
   refs.exportView.hidden = history;
   refs.historyView.hidden = !history;
   refs.navWorkspace.removeAttribute("aria-current");
+  refs.navUnfilled.removeAttribute("aria-current");
   refs.navHistory.removeAttribute("aria-current");
-  (history ? refs.navHistory : refs.navWorkspace).setAttribute("aria-current", "page");
-  (history ? refs.historyTitle : refs.exportTitle).focus({ preventScroll: false });
+  const selected = unfilled ? refs.navUnfilled : refs.navWorkspace;
+  (history ? refs.navHistory : selected).setAttribute("aria-current", "page");
+  setText(refs.exportTitle, businessLabels[business]);
+  setText(refs.exportDescription, unfilled ? "按地块汇总停车时长、临停账单和月租明细。"
+    : "按台账地块查找车场，生成通道报表和校核版台账。");
+  refs.rentField.hidden = !unfilled;
+  refs.billingSource.hidden = !unfilled;
+  refs.unfilledRules.hidden = !unfilled;
+  refs.unfilledIncomeRule.hidden = !unfilled;
+  renderConfig();
+  refs.workPane.scrollTop = 0;
+  (history ? refs.historyTitle : refs.exportTitle).focus({ preventScroll: true });
 }
 
 function appendDirectory(parent, child) {
@@ -279,8 +317,9 @@ function renderConfig() {
   const invalid = Boolean(from && to && from > to);
   refs.dateHint.hidden = !invalid;
   refs.dateEnd.setAttribute("aria-invalid", String(invalid));
-  const hasConfig = refs.ledger.value && from && to && refs.output.value && !invalid;
-  refs.start.disabled = !usable || !hasConfig || busy.has("ledger") || busy.has("output");
+  const needsRent = business === "unfilled" && !refs.rent.value;
+  const hasConfig = refs.ledger.value && !needsRent && from && to && refs.output.value && !invalid;
+  refs.start.disabled = !usable || !hasConfig || busy.has("ledger") || busy.has("rent") || busy.has("output");
 
   let hint = "";
   if (jobActive()) {
@@ -289,6 +328,8 @@ function renderConfig() {
     hint = "验证登录后可开始设置。";
   } else if (!refs.ledger.value) {
     hint = "请选择台账文件。";
+  } else if (needsRent) {
+    hint = "请选择对应统计期间的月租明细。";
   } else if (!from || !to) {
     hint = "请选择完整的统计日期。";
   } else if (invalid) {
@@ -298,6 +339,7 @@ function renderConfig() {
   }
   setText(refs.startHint, hint);
   refs.pickLedger.disabled = busy.has("ledger");
+  refs.pickRent.disabled = busy.has("rent");
   refs.pickOutput.disabled = busy.has("output");
   renderSources();
 }
@@ -415,7 +457,10 @@ function renderIssues(issues, unfinished) {
   issueSignature = signature;
   refs.jobIssues.hidden = !issues.length && !unfinished;
   setText(refs.jobIssueSummary, issues.length ? issueTally(issues) : "未完成车场详情可在汇总表或任务日志中查看。");
-  refs.jobIssueDetails.replaceChildren(...(issues.length ? [issueDetails(issues)] : []));
+  const current = refs.jobIssueDetails.querySelector(".issue-list");
+  if (!issues.length) refs.jobIssueDetails.replaceChildren();
+  else if (current) current.replaceWith(issueList(issues));
+  else refs.jobIssueDetails.append(issueDetails(issues));
 }
 
 function renderJob() {
@@ -539,13 +584,16 @@ function historyLink(target, label) {
 }
 
 function renderHistory() {
-  const history = Array.isArray(snapshot.history) ? snapshot.history : [];
+  const all = Array.isArray(snapshot.history) ? snapshot.history : [];
+  const filter = refs.historyBusiness.value;
+  const history = filter ? all.filter((item) => businessOf(item) === filter) : all;
   const disableResume = jobActive() || busy.has("verify") || busy.has("new-export") || authStatus() === "verifying";
-  const signature = JSON.stringify([history, disableResume]);
+  const signature = JSON.stringify([history, all.length, filter, disableResume]);
   if (historySignature === signature) return;
   historySignature = signature;
-  refs.historyCount.hidden = !history.length;
-  setText(refs.historyCount, displayCount(history.length));
+  refs.historyCount.hidden = !all.length;
+  setText(refs.historyCount, displayCount(all.length));
+  setText(refs.historyEmptyTitle, filter ? "该业务暂无历史记录" : "暂无历史记录");
   refs.historyEmpty.hidden = Boolean(history.length);
   refs.historyWrap.hidden = !history.length;
 
@@ -558,7 +606,8 @@ function renderHistory() {
   for (const record of ordered) {
     const row = document.createElement("tr");
     appendCell(row, displayTime(record.createdAt, dateTimeFormat) || "—");
-    appendCell(row, filename(record.ledger), "", clean(record.ledger));
+    appendCell(row, businessLabels[businessOf(record)]);
+    appendCell(row, filename(record.ledger), record.rent ? filename(record.rent) : "", clean(record.ledger));
     appendCell(row, [clean(record.start), clean(record.end)].filter(Boolean).join(" 至 ") || "—");
     const result = document.createElement("td");
     const status = document.createElement("span");
@@ -667,8 +716,8 @@ async function perform(action, handler) {
 
 async function resumeJob(job) {
   if (jobActive() || busy.has("new-export") || !canResume(job)) return;
-  showView("workspace");
   if (authStatus() !== "verified") {
+    showView("workspace", businessOf(snapshot.job ?? job));
     showNotice("请先验证浏览器登录，再继续任务。");
     refs.verify.focus();
     return;
@@ -677,24 +726,28 @@ async function resumeJob(job) {
   const current = result?.job;
   if (current?.id === job.id) {
     setPath(refs.ledger, current.ledger);
+    setPath(refs.rent, current.rent);
     refs.dateStart.value = clean(current.start);
     refs.dateEnd.value = clean(current.end);
     setWorkerCount(current.workers);
-    renderConfig();
+    showView("workspace", businessOf(current));
   }
 }
 
-async function newExport() {
-  showView("workspace");
+async function newExport(mode) {
   if (jobActive()) {
-    showNotice("当前任务仍在运行，结束后可新建导出。");
+    showView("workspace", businessOf(snapshot.job));
+    showNotice("当前正在执行「" + businessLabels[business] + "」，结束后可新建导出。");
     return;
   }
+  if (busy.has("new-export") || busy.has("ledger") || busy.has("rent") || busy.has("output")) return;
   await perform("new-export", async () => {
     const result = await api.newExport();
     setPath(refs.ledger, "");
+    setPath(refs.rent, "");
     refs.dateStart.value = "";
     refs.dateEnd.value = "";
+    showView("workspace", mode);
     return result;
   });
 }
@@ -716,11 +769,14 @@ async function selectPath(action, picker, input) {
   });
 }
 
-refs.navWorkspace.addEventListener("click", newExport);
+refs.navWorkspace.addEventListener("click", () => newExport("operated"));
+refs.navUnfilled.addEventListener("click", () => newExport("unfilled"));
 refs.navHistory.addEventListener("click", () => showView("history"));
-refs.newFromHistory.addEventListener("click", newExport);
+refs.newFromHistory.addEventListener("click", () => newExport(refs.historyBusiness.value || business));
+refs.historyBusiness.addEventListener("change", renderHistory);
 refs.verify.addEventListener("click", () => perform("verify", () => api.verify()));
 refs.pickLedger.addEventListener("click", () => selectPath("ledger", () => api.pickLedger(), refs.ledger));
+refs.pickRent.addEventListener("click", () => selectPath("rent", () => api.pickRent(), refs.rent));
 refs.pickOutput.addEventListener("click", () => selectPath("output", () => api.pickOutput(), refs.output));
 refs.dateStart.addEventListener("input", renderConfig);
 refs.dateEnd.addEventListener("input", renderConfig);
@@ -732,7 +788,7 @@ refs.openFolder.addEventListener("click", () => openPath(snapshot.job?.outputDir
 refs.resultClose.addEventListener("click", () => refs.result.close());
 refs.resultDetails.addEventListener("click", () => {
   refs.result.close();
-  showView("workspace");
+  showView("workspace", businessOf(snapshot.job));
   const details = refs.jobIssueDetails.querySelector("details");
   if (details) {
     details.open = true;
@@ -745,7 +801,9 @@ refs.form.addEventListener("submit", (event) => {
   event.preventDefault();
   if (refs.start.disabled) return;
   perform("start", () => api.start({
+    business,
     ledger: refs.ledger.value,
+    rent: business === "unfilled" ? refs.rent.value : "",
     start: refs.dateStart.value,
     end: refs.dateEnd.value,
     outputDir: refs.output.value,

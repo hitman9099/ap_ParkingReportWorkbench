@@ -35,8 +35,11 @@ PRIOR_MATCHES = (WORKSPACE / "exports" / f"批量_{DEFAULT_START}至{DEFAULT_END
 
 
 def scope(args):
-    return {"start": args.start.isoformat(), "end": args.end.isoformat(),
-            "status": None, "entry_channel": "each_selectable"}
+    result = {"start": args.start.isoformat(), "end": args.end.isoformat(),
+              "status": None, "entry_channel": "each_selectable"}
+    if getattr(args, "business", "operated") == "unfilled":
+        result["business"] = "unfilled"
+    return result
 
 
 def load_progress(manifest, names, args):
@@ -92,7 +95,8 @@ def channel_control(page):
 
 def selected_text(combobox):
     select = combobox.locator(
-        "xpath=ancestor::*[contains(concat(' ', normalize-space(@class), ' '), ' el-select ')][1]"
+        "xpath=ancestor::*[contains(concat(' ', normalize-space(@class), ' '), ' el-select ')"
+        " or contains(concat(' ', normalize-space(@class), ' '), ' el-select-v2 ')][1]"
     )
     return select.inner_text().strip()
 
