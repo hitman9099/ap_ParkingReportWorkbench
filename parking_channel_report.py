@@ -42,9 +42,10 @@ CHANNEL_STATES = {
     "no_channels": "未取得通道",
     "skipped": "未处理",
     "queued": "待下载",
+    "rate_limited": "平台限流待续",
 }
 FINAL_CHANNELS = {"已核对并汇总", "查询为零"}
-PENDING_CHANNELS = {"未查询", "未处理", "待处理", "待下载", "已匹配待导出"}
+PENDING_CHANNELS = {"未查询", "未处理", "待处理", "待下载", "已匹配待导出", "平台限流待续"}
 KNOWN_CHANNEL_STATES = FINAL_CHANNELS | PENDING_CHANNELS
 
 
@@ -128,8 +129,10 @@ def reconcile(entries, source_dir, output, start, end):
                     raise ValueError("同一原始报表已对应另一个查询通道")
                 if exported is not None and exported != expected:
                     raise ValueError("平台查询条数与报表条数不一致")
-                validation = validate_export(raw, project=matched_name, start=start, end=end,
-                                             status=None, entry_channel=name, expected_rows=expected)
+                validation = validate_export(
+                    raw, project=matched_name, start=start, end=end, status=None, entry_channel=name,
+                    expected_rows=expected, time_basis="entry" if entry.get("provider") == "cxyun" else "event",
+                )
                 with export_rows(raw) as (headers, _):
                     item.update(state="已核对并汇总" if expected else "查询为零", path=raw, headers=headers,
                                 exported=validation.row_count, merged=validation.row_count)
@@ -209,12 +212,50 @@ def build_report(manifest, output, start, end):
     measures = write_audit(sheet, outcomes, start, end)
     if written != measures["merged_rows"] or written != sum(measures["status_counts"].values()):
         raise ValueError("通道审计条数与写入明细条数不一致。")
+    if any(entry.get("provider") == "cxyun" for entry in entries):
+        write_cxyun_receipts(workbook, entries)
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent) as staging:
         ready = Path(staging) / "report.xlsx"
         workbook.save(ready)
         os.replace(ready, output)
     return measures
+
+
+def write_cxyun_receipts(workbook, entries):
+    sheet = workbook.create_sheet("智慧停车分段核对")
+    sheet.freeze_panes = "D2"
+    headers = ("地块名称", "数据来源", "入场通道", "开始日期", "结束日期", "核验条数",
+               "明细页数", "实收金额（元）", "结果或原因")
+    for index, width in enumerate((38, 23, 35, 15, 15, 13, 13, 18, 64), 1):
+        sheet.column_dimensions[get_column_letter(index)].width = width
+    add_header(sheet, headers)
+    for entry in entries:
+        if entry.get("provider") != "cxyun":
+            continue
+        name = entry["source_name"]
+        if not entry.get("channels"):
+            sheet.append([cell(sheet, value) for value in
+                          (name, "车辆进出记录", None, None, None, None, None, None, entry.get("note"))])
+        for lane in entry.get("channels", []):
+            for segment in lane.get("segments", []):
+                sheet.append([cell(sheet, value) for value in (
+                    name, "车辆进出记录", lane["channel"], segment["start"], segment["end"],
+                    segment["records"], segment["requests"], None, "按入场时间核验",
+                )])
+            if lane.get("note"):
+                sheet.append([cell(sheet, value) for value in
+                              (name, "车辆进出记录", lane["channel"], None, None, None, None, None, lane["note"])])
+        bill = entry.get("billing", {})
+        for segment in bill.get("segments", []):
+            values = (name, "收费日报", None, segment["start"], segment["end"], segment["days"],
+                      None, float(segment["amount"]), "已核对实收")
+            row = [cell(sheet, value) for value in values]
+            row[7].number_format = "#,##0.00"
+            sheet.append(row)
+        if bill.get("note"):
+            sheet.append([cell(sheet, value) for value in
+                          (name, "收费日报", None, None, None, None, None, None, bill["note"])])
 
 
 def main():

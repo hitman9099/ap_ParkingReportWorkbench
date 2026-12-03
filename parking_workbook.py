@@ -51,6 +51,7 @@ def validate_export(
     status: str | None,
     expected_rows: int,
     entry_channel: str | None = None,
+    time_basis: str = "event",
 ) -> ExportValidation:
     """Verify the query metadata and each record's timestamp for its recorded status."""
     project = project.strip()
@@ -58,6 +59,8 @@ def validate_export(
         raise ExportValidationError("须提供完整停车场名称。")
     if status is not None and status not in TIME_HEADERS:
         raise ExportValidationError("状态须为入场、出场或不筛选。")
+    if time_basis not in {"event", "entry"}:
+        raise ExportValidationError("无法识别车辆报表的日期核验口径。")
     if entry_channel is not None:
         entry_channel = entry_channel.strip()
         if not entry_channel:
@@ -132,7 +135,7 @@ def validate_export(
                     channel_column >= len(values) or str(values[channel_column]).strip() != entry_channel
                 ):
                     raise ExportValidationError(f"第 {row_number} 行的入场通道与查询不符。")
-                time_header = TIME_HEADERS[row_status]
+                time_header = TIME_HEADERS["入场" if time_basis == "entry" else row_status]
                 time_column = columns[time_header]
                 timestamp = _read_timestamp(
                     values[time_column] if time_column < len(values) else None,

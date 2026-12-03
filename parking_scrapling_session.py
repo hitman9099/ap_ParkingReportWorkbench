@@ -202,17 +202,17 @@ def platform_session(profile, *, executable_path=None, storage_state=None, tab_s
         yield context, page
 
 
-def restore_tab_session(page, state):
+def restore_tab_session(page, state, *, handoff=LOCAL_SESSION_HANDOFF, check_origin=check_platform_origin):
     # This response is fulfilled inside the browser. The saved values never leave the local process.
-    page.route(LOCAL_SESSION_HANDOFF, lambda route: route.fulfill(
+    page.route(handoff, lambda route: route.fulfill(
         status=200, content_type="text/html", body="<!doctype html><title>Local session handoff</title>",
         headers={"x-scrapling-local-handoff": "1"},
     ), times=1)
     try:
-        response = page.goto(LOCAL_SESSION_HANDOFF, wait_until="domcontentloaded", timeout=12_000)
+        response = page.goto(handoff, wait_until="domcontentloaded", timeout=12_000)
         if response is None or response.header_value("x-scrapling-local-handoff") != "1":
             raise LoginRequiredError("未能在本机恢复停车平台的标签页会话。")
-        check_platform_origin(page)
+        check_origin(page)
         page.evaluate("values => { for (const [key, value] of values) sessionStorage.setItem(key, value); }", state)
     except BrowserError:
         raise LoginRequiredError("未能在本机恢复停车平台的标签页会话。") from None

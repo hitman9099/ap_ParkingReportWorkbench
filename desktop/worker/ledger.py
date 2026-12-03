@@ -49,6 +49,7 @@ GOOD_FILL = PatternFill("solid", fgColor="DAF0E4")
 OK_CHANNELS = {"已核对并汇总", "查询为零"}
 TOTAL_RE = re.compile(r"(?:合计|总计|小计|总数)(?:[：:]?.*)?$")
 DURATION_RE = re.compile(r"(?:(\d+)天)?(?:(\d+)小时)?(?:(\d+)分钟)?")
+CXYUN_DURATION_RE = re.compile(r"(?:(\d+)[天日])?(?:(\d+)(?:小时|时))?(?:(\d+)(?:分钟|分))?")
 AUDIT_COLUMNS = (
     "名单车场", "查找方式", "实际搜索词", "平台项目名称", "项目编码", "查询入场通道",
     "车场查找结果", "通道处理结果", "平台查询条数", "报表条数", "核验条数", "原始报表", "备注",
@@ -111,6 +112,7 @@ class ReportReview:
     by_site: dict
     issues: list
     duplicate_rows: list
+    cxyun_receipts: list
 
 
 def _text(value):
@@ -267,14 +269,15 @@ def _timestamp(value):
         return None
 
 
-def _minutes(value):
+def _minutes(value, *, cxyun=False):
     if isinstance(value, timedelta):
         whole, extra = divmod(value.total_seconds(), 60)
         return int(whole) if whole >= 0 and not extra else None
     if isinstance(value, time) and value.second == value.microsecond == 0:
         return value.hour * 60 + value.minute
     text = re.sub(r"\s+", "", _text(value))
-    match = DURATION_RE.fullmatch(text) if text else None
+    pattern = CXYUN_DURATION_RE if cxyun else DURATION_RE
+    match = pattern.fullmatch(text) if text else None
     if match is None:
         return None
     days, hours, minutes = (int(component or 0) for component in match.groups())
@@ -367,19 +370,20 @@ def _analyze_report(path, start, end):
                 if key not in expected or expected[key][0] != park or entry_gate != requested:
                     raise ValueError(f"{sheet.title}第 {line} 行与已核验的车场、查询通道或来源报表不符。")
                 entered, exited = _timestamp(entered), _timestamp(exited)
-                event = {"入场": entered, "出场": exited}.get(state)
-                if event is None or not start <= event.date() <= end:
+                cxyun = code.startswith("CXYUN-")
+                event = entered if cxyun else {"入场": entered, "出场": exited}.get(state)
+                if state not in {"入场", "出场"} or event is None or not start <= event.date() <= end:
                     raise ValueError(f"{sheet.title}第 {line} 行的事件状态或发生日期超出核验范围。")
                 actual_counts[key] += 1
                 counts["records"] += 1
                 stats = by_site[source]
                 stats["records"] += 1
                 reason = []
-                minutes = _minutes(duration)
-                counted = state == "出场" and minutes is not None
+                minutes = _minutes(duration, cxyun=cxyun)
+                counted = minutes is not None and (cxyun or state == "出场")
                 if state == "入场":
                     counts["entry_records"] += 1
-                    if exited is not None or _text(duration):
+                    if exited is not None or (_text(duration) and not cxyun):
                         reason.append("入场状态附出场时间或停车时长")
                 else:
                     counts["exit_records"] += 1
@@ -388,13 +392,17 @@ def _analyze_report(path, start, end):
                         reason.append("停车时长无法识别" if _text(duration) else "缺少停车时长")
                     if entered is None:
                         reason.append("缺少有效入场时间")
+                    elif exited is None:
+                        reason.append("缺少有效出场时间")
                     elif entered > exited:
                         reason.append("入场晚于出场")
                     elif counted and not 0 <= minutes * 60 - (exited - entered).total_seconds() < 60:
                         reason.append("报表时长与进出场时间差非整分钟口径")
-                    if counted:
-                        stats["minutes"] += minutes
-                        stats["included"] += 1
+                if counted:
+                    stats["minutes"] += minutes
+                    stats["included"] += 1
+                elif cxyun and state == "入场" and _text(duration):
+                    reason.append("智慧停车停车时长无法识别")
                 if reason:
                     issues.append((source, code, f"{sheet.title}!{line}", state, "、".join(reason), "已按报表计入" if counted else "未计入"))
                 if order:
@@ -407,7 +415,12 @@ def _analyze_report(path, start, end):
         if any(actual_counts[key] != value[1] for key, value in expected.items()):
             raise ValueError("报表明细实际条数与通道核验条数不一致。")
         duplicate_rows = [_duplicate_group([studies[order], *records]) for order, records in duplicates.items()]
-        return ReportReview(audit, counts, by_site, issues, duplicate_rows)
+        receipts = []
+        if "智慧停车分段核对" in workbook:
+            sheet = workbook["智慧停车分段核对"]
+            sheet.reset_dimensions()
+            receipts = list(sheet.iter_rows(min_row=2, values_only=True))
+        return ReportReview(audit, counts, by_site, issues, duplicate_rows, receipts)
     finally:
         workbook.close()
 
@@ -522,7 +535,7 @@ def _render_reviews(workbook, spec, review, start, end, amounts, missing, existi
     for label, value in summary_values:
         _append(summary, (label, value))
         summary.cell(summary.max_row, 2).number_format = HOURS_FORMAT if label.endswith("（小时）") else COUNT_FORMAT
-    _append(summary, ("时长按可解析的出场记录累计。入场状态及无有效时长的出场行计入报表行数。",))
+    _append(summary, ("利民按可解析的出场时长累计。智慧停车按入场时间筛选并累计页面提供的可解析停车时长。",))
     _append(summary, ("重复订单扣减为复核建议，写入台账的时长保留原报表口径。",))
     if missing:
         _append(summary, ("本次写入时长仅包含已更新地块。原台账合计可能包含待核对地块已有的数值。",))
@@ -530,6 +543,14 @@ def _render_reviews(workbook, spec, review, start, end, amounts, missing, existi
     _section(summary, "异常明细", ("名单车场", "项目编码", "来源行位置", "出入状态", "问题", "计入情况"), review.issues)
     _section(summary, "重复订单核对", ("名单车场", "项目编码", "判断依据", "复核或拟保留位置", "拟扣减位置", "拟扣减分钟"), review.duplicate_rows)
     _section(summary, "原台账公式问题", ("地块名称", "公式单元格", "显示结果", "建设费位置", "建设费原值", "待核对原因"), existing_errors)
+    if review.cxyun_receipts:
+        for column, width in {"G": 13, "H": 18, "I": 63}.items():
+            summary.column_dimensions[column].width = width
+        first = summary.max_row + 3
+        _section(summary, "智慧停车分段核对", ("地块名称", "数据来源", "入场通道", "开始日期", "结束日期",
+                "核验条数", "明细页数", "实收金额（元）", "结果或原因"), review.cxyun_receipts)
+        for line in range(first, summary.max_row + 1):
+            summary.cell(line, 8).number_format = HOURS_FORMAT
     summary.freeze_panes = "A4"
     return {"hours": total / 60, "updated_parks": len(amounts), "unresolved_parks": len(missing),
             "records": review.counts["records"], "entry_records": review.counts["entry_records"],
@@ -687,7 +708,7 @@ def _restore_caches(saved, ready, workbook, old_values, changed):
             final.writestr(member, data)
 
 
-def _write_unfilled(sheet, spec, original_sheet, platform_counts, days, rents, bills, put, targets):
+def _write_unfilled(sheet, spec, original_sheet, platform_counts, cxyun_minutes, days, rents, bills, put, targets):
     columns = _unfilled_columns(cell.value for cell in sheet[spec.header_row])
     issues, income = [], []
 
@@ -711,15 +732,14 @@ def _write_unfilled(sheet, spec, original_sheet, platform_counts, days, rents, b
         else:
             problem("ledger_field", UTILIZATION_HEADER, f"{utilization.coordinate} 没有现有公式可沿用。")
 
-        if name in platform_counts:
-            records = platform_counts[name]
-            average = records / days
-            if fill(AVERAGE_HEADER, average, HOURS_FORMAT):
+        if name in platform_counts or name in cxyun_minutes:
+            numerator, divisor = (cxyun_minutes[name], 60 * 30) if name in cxyun_minutes else (platform_counts[name], days)
+            if fill(AVERAGE_HEADER, numerator / divisor, HOURS_FORMAT):
                 spaces = decimal_value(original_sheet.cell(row, columns[SPACES_HEADER]).value)
                 if spaces is None or spaces < 0 or spaces != spaces.to_integral_value():
                     problem("ledger_field", SATURATION_HEADER, "规划车位数缺失或无效。")
                 else:
-                    fill(SATURATION_HEADER, "是" if records > spaces * days else "否")
+                    fill(SATURATION_HEADER, "是" if numerator > spaces * divisor else "否")
 
         people, rent_income, rent_note = rents[name]
         if rent_note:
@@ -746,14 +766,16 @@ def _write_unfilled(sheet, spec, original_sheet, platform_counts, days, rents, b
     return issues, income
 
 
-def _render_unfilled_review(sheet, issues, income, platform_counts, days):
+def _render_unfilled_review(sheet, issues, income, platform_counts, cxyun_minutes, days):
     _section(sheet, "日均停车量核对", ("核对项目", "本次结果"), [
         ("统计天数", days),
-        ("纳入日均核对的地块数", len(platform_counts)),
-        ("纳入日均核对的平台查询总条数", sum(platform_counts.values())),
+        ("利民纳入日均核对的地块数", len(platform_counts)),
+        ("利民纳入日均核对的平台查询总条数", sum(platform_counts.values())),
+        ("智慧停车纳入日均核对的地块数", len(cxyun_minutes)),
     ])
-    _append(sheet, ("统计天数含首尾两天。日均停车量等于已核验的平台查询总条数除以统计天数，入场和出场均计入。",))
-    _append(sheet, ("月总停车时长按已核验出场记录的有效时长累计，换算为小时。",))
+    _append(sheet, ("利民日均为已核验的平台查询总条数除以含首尾的统计天数，入场和出场均计入。",))
+    if cxyun_minutes:
+        _append(sheet, ("智慧停车日均为核验后的月总停车时长（小时）除以 30。临停金额来自收费日报的实收金额。",))
     _append(sheet, ("过饱和沿用台账规则，按未舍入的日均停车量与规划车位数比较。",))
     _section(sheet, "收入核对", ("核对项目", "本次结果"), [
         ("已写入实收的地块数", len(income)),
@@ -794,6 +816,7 @@ def write_ledger(input_path, channel_report_path, output_path, start, end, *, al
             raise ValueError("报表含当前台账以外的地块，请核对输入文件。")
         missing, amounts, targets, changed = [], {}, {}, set()
         platform_counts = {}
+        cxyun_minutes = {}
 
         def put(cell, value, format_code=None):
             if cell.value != value:
@@ -807,7 +830,10 @@ def write_ledger(input_path, channel_report_path, output_path, start, end, *, al
             channels = audit_by_site[source_name]
             complete = bool(channels) and all(row[7] in OK_CHANNELS for row in channels)
             if rents is not None and complete:
-                platform_counts[site.name] = sum(row[8] for row in channels)
+                if channels[0][4].startswith("CXYUN-"):
+                    cxyun_minutes[site.name] = review.by_site[source_name]["minutes"]
+                else:
+                    platform_counts[site.name] = sum(row[8] for row in channels)
             target = sheet.cell(site.row, spec.duration_column)
             target.number_format = HOURS_FORMAT
             if target.data_type == "f":
@@ -831,8 +857,8 @@ def write_ledger(input_path, channel_report_path, output_path, start, end, *, al
         if rents is not None:
             days = (end - start).days + 1
             issues, income = _write_unfilled(sheet, spec, original_values[spec.sheet_name], platform_counts,
-                                             days, rents, bills or {}, put, targets)
-            _render_unfilled_review(workbook[REVIEW_SHEETS[1]], issues, income, platform_counts, days)
+                                             cxyun_minutes, days, rents, bills or {}, put, targets)
+            _render_unfilled_review(workbook[REVIEW_SHEETS[1]], issues, income, platform_counts, cxyun_minutes, days)
             result["unfilled_issues"] = issues
         workbook.calculation = CalcProperties(calcMode="auto", fullCalcOnLoad=True, forceFullCalc=True)
         output.parent.mkdir(parents=True, exist_ok=True)

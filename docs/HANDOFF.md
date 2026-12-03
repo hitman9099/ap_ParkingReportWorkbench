@@ -2,8 +2,8 @@
 
 ## 接手入口
 
-- 项目是 Windows x64 免安装桌面应用。Electron 管理界面和任务，由 Python 工作程序通过 Scrapling／Patchright 查询利民停车管理平台，处理 `.xlsx` 使用 openpyxl 和 lxml。
-- `main` 的源码版本为 **v1.1.4**，由 `desktop/package.json` 和 `desktop/package-lock.json` 定义。最近的公开便携版为 **v1.0.6**，对应提交 `f0b7475c94eadd22ab1c597acb523ba056f59ea8`。 [GitHub Release v1.0.6](https://github.com/hitman9099/ap_ParkingReportWorkbench/releases/tag/v1.0.6)
+- 项目是 Windows x64 免安装桌面应用。Electron 管理界面和任务，由 Python 工作程序通过 Scrapling／Patchright 查询利民停车管理平台及智慧停车。Excel 使用 openpyxl 和 lxml 处理。
+- 当前构建版本为 **v1.2.1**，由 `desktop/package.json` 和 `desktop/package-lock.json` 定义。公开便携版仍见 [GitHub Release v1.0.6](https://github.com/hitman9099/ap_ParkingReportWorkbench/releases/tag/v1.0.6)。
 - 要运行当前源码功能，按 [README 的构建步骤](../README.md#从源码构建) 生成 `desktop/dist/ANPING.exe`。 `.venv`、构建目录、正式台账、报表和会话属于本地数据。
 
 接手先执行下面两个命令。修改前确认目标是界面、任务流程、报表汇总还是发布，使用相应入口验证。
@@ -21,6 +21,7 @@ git log -4 --oneline --decorate
 | 改任务按钮、状态流转、续跑、取消、输出目录和历史 | [`desktop/src/main.cjs`](../desktop/src/main.cjs) 的 `registerIPC`、`launchJob`、`applyResult`、`recoverHistoryItem`。IPC 由 [`preload.cjs`](../desktop/src/preload.cjs) 暴露。 |
 | 改会话验证、车场并行、状态事件和落盘 | [`desktop/worker/main.py`](../desktop/worker/main.py) 的 `verify`、`run`、`export_with_sessions`、`process_queue` 和 `publish_result`。标准输出是 UTF-8 JSON Lines 事件。 |
 | 查找认证、验证窗口和本地会话恢复 | [`desktop/worker/session.py`](../desktop/worker/session.py)、[`parking_scrapling_session.py`](../parking_scrapling_session.py)。 |
+| 改智慧停车的三个指定车场、分段和收费日报 | [`desktop/worker/cxyun.py`](../desktop/worker/cxyun.py) 与 [`desktop/worker/main.py`](../desktop/worker/main.py) 中的 `export_cxyun`。明细按入场日期校核，工作簿格式由 `parking_channel_report.py` 和 `ledger.py` 管理。 |
 | 改平台目录和车场匹配 | [`parking_batch.py`](../parking_batch.py) 的 `read_catalog`、`resolve_roster`，以及 [`parking_batch_match.py`](../parking_batch_match.py) 的 `match_catalog`、`search_keywords`。桌面的已确认别名在 `desktop/worker/main.py` 的 `ALIASES`。 |
 | 改通道筛选、提交、下载和平台等待 | [`parking_channel_batch.py`](../parking_channel_batch.py) 的 `process_park`、`read_channels`、`query_channel`，以及 [`parking_export.py`](../parking_export.py) 的 `export_park`、`wait_for_report`。 |
 | 改未填台账的临停交易金额与月租 | [`desktop/worker/billing.py`](../desktop/worker/billing.py) 的 `read_temporary_amount`，以及 [`desktop/worker/ledger.py`](../desktop/worker/ledger.py) 的 `read_rent`、`_write_unfilled`。 |
@@ -65,6 +66,16 @@ git log -4 --oneline --decorate
 | 通道条数不一致或报表生成超时 | 使用核对表、原始报表和 `.pending` 查明待生成、歧义或范围不符。用「继续未完成」复查原任务。 |
 | 台账总时长和预期不同 | 先看该地块各通道是否通过核验，再对照「最终汇总」的未计入行、重复订单建议和未更新地块原值。用原始台账对照写入副本。 |
 
+## 智慧停车查询
+
+- 一个验证按钮发送两套独立的 `auth` 状态，智慧停车事件带 `platform: "cxyun"`。在官方 HTTPS 窗口手动完成验证，随后于后台用车场目录确认权限。两套会话分别保存，智慧停车快照位于 `browser/cxyun`，由 Windows DPAPI 保护。单个平台验证失败时，另一个已验证平台的工作可继续。
+- `cxyun.SITES` 定义三个指定车场。按当前账号可访问的目录确认名称，匹配失败时记录原因。智慧停车的项目标识使用 `CXYUN-` 前缀区分来源。
+- 每任务读取一次智慧停车所属车场目录并复用，处理到每个车场时查询一次入场通道。车辆进出记录按 16 天分段，每通道逐页读取，页大小 100，每段至多 1,000 页，核验页总数、停车记录号、车场、通道和入场时间。续跑复用已通过校核的通道工作簿；失败通道从首段重新核对。
+- 未填台账每车场每 32 天分段查询一次收费日报，校核车场和日期并累加「实收金额」。保留已通过的分段金额，续跑仅查缺段。每段收费日报的核验条数指日报日期行数。
+- 智慧停车目录、通道、车辆分页和收费日报共用串行请求节奏。每个请求结束后至少等待 2 秒，单请求最多等待 16 秒。遇到明确限流时，保存截止时间并暂停 60 秒，整次任务最多重试一次，之后请求间隔至少 5 秒。若平台的 `Retry-After` 超过 60 秒，本轮直接暂停。再次限流时停止这一平台的后续请求，至少冷却 5 分钟，并遵守更长的 `Retry-After`。这些间隔是客户端策略，平台的真实阈值尚未公布。
+- 冷却截止时间保存在本机智慧停车配置目录的 `report-cooldown.json`。验证与续跑均先读截止时间，再决定是否联系平台。界面和工作簿记录受影响车场及最早续跑时间。完成并通过本地校验的车场直接复用，无须重新查询目录中的对应车场或通道。零条停止分页，取消在等待和请求边界检查。
+- `请求统计*.json` 内的 `cxyun` 记录智慧停车的实际 HTTP、API 和峰值，`reportQueries` 记录目录、通道、车辆分页及收费日报查询数，含失败与重试。另记录 `rateLimits` 和 `pausedUntil`。浏览器初始化的请求单列在总数和峰值中。平台内部 SQL、缓存命中和多人负载需另行测量。
+
 ## 开发与验收
 
 全新环境按 [README](../README.md#从源码构建) 安装依赖。Windows 开发环境优先用项目 `.venv`，避免误用系统商店别名。下面命令从项目根目录运行。
@@ -74,6 +85,7 @@ git log -4 --oneline --decorate
 .\.venv\Scripts\python.exe -m py_compile (git ls-files -- '*.py')
 npm --prefix desktop run check
 node --check .\desktop\src\renderer\renderer.js
+.\.venv\Scripts\python.exe -m unittest discover -s desktop/worker/tests -v
 ```
 
 开发启动从 `desktop` 运行 `npm start`。没有 `build/chromium` 时先运行 `.\build.ps1 -Target browser`。首次开发启动可能补下载 Electron。开发端默认从项目 `.venv` 启动 Python，也可用 `PARKING_WORKER_PYTHON` 指定开发解释器。仓库内的离线入口是下方启动检查；更深的回归用临时目录和合成数据按下表准备。

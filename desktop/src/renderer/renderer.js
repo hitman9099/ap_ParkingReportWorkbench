@@ -7,6 +7,7 @@ const refs = {
   shellAuthText: byId("shell-auth-text"),
   authPanel: byId("auth-panel"),
   authMessage: byId("auth-message"),
+  cxyunAuthMessage: byId("cxyun-auth-message"),
   verify: byId("verify-button"),
   notice: byId("notice"),
   config: byId("config-fields"),
@@ -118,6 +119,7 @@ const issueLabels = {
   report_failed: "通道汇总失败",
   ledger_failed: "台账生成失败",
   billing_failed: "临停账单待核对",
+  rate_limited: "平台限流待续",
   rent_issue: "月租明细待核对",
   ledger_field: "台账字段待核对",
   artifact_missing: "结果文件不可用",
@@ -216,6 +218,10 @@ function authStatus() {
   return Object.hasOwn(authLabels, value) ? value : "unverified";
 }
 
+function somePlatformVerified() {
+  return authStatus() === "verified" || snapshot.cxyunAuth?.status === "verified";
+}
+
 function jobActive() {
   return ["running", "cancelling"].includes(statusOf(snapshot.job)) || busy.has("start") || busy.has("resume");
 }
@@ -294,19 +300,29 @@ function renderSources() {
 
 function renderConfig() {
   const status = authStatus();
-  const [label, tone, message, verifyLabel] = authLabels[status];
+  const second = snapshot.cxyunAuth?.status || "unverified";
+  const primaryMessage = clean(snapshot.auth?.message);
+  const secondaryMessage = clean(snapshot.cxyunAuth?.message);
+  const [label, primaryTone, message, verifyLabel] = authLabels[status];
+  const secondLabel = {
+    verified: "已验证", verifying: "验证中", error: "待重新验证", unverified: "待验证", rate_limited: "查询冷却中",
+  };
+  const waiting = status === "verifying" || second === "verifying";
+  const both = status === "verified" && second === "verified";
+  const tone = waiting ? "working" : both ? "success" : somePlatformVerified() ? "warning" : primaryTone;
   refs.shellAuth.dataset.tone = tone;
-  setText(refs.shellAuthText, label);
+  setText(refs.shellAuthText, waiting ? "正在验证登录" : both ? "两个平台已验证" : somePlatformVerified() ? "1 / 2 平台已验证" : label);
   refs.authPanel.dataset.tone = tone;
-  setText(refs.authMessage, clean(snapshot.auth?.message) || message);
-  setText(refs.verify, verifyLabel);
-  refs.verify.disabled = status === "loading" || status === "verifying" ||
+  setText(refs.authMessage, `利民停车 · ${secondLabel[status] || "待验证"} · ${primaryMessage || message}`);
+  setText(refs.cxyunAuthMessage, `智慧停车 · ${secondLabel[second] || "待验证"}${secondaryMessage ? " · " + secondaryMessage : ""}`);
+  setText(refs.verify, waiting ? "验证中…" : somePlatformVerified() ? "重新验证" : verifyLabel);
+  refs.verify.disabled = status === "loading" || waiting ||
     busy.has("verify") || busy.has("new-export") || jobActive();
-  const usable = status === "verified" && !jobActive() && !busy.has("new-export");
+  const usable = somePlatformVerified() && !waiting && !jobActive() && !busy.has("new-export");
   refs.config.disabled = !usable;
   if (jobActive()) {
     setBadge(refs.configStatus, "任务运行中", "working");
-  } else if (status === "verified") {
+  } else if (somePlatformVerified()) {
     setBadge(refs.configStatus, "可设置", "success");
   } else {
     setBadge(refs.configStatus, "待验证", "neutral");
@@ -716,7 +732,7 @@ async function perform(action, handler) {
 
 async function resumeJob(job) {
   if (jobActive() || busy.has("new-export") || !canResume(job)) return;
-  if (authStatus() !== "verified") {
+  if (!somePlatformVerified()) {
     showView("workspace", businessOf(snapshot.job ?? job));
     showNotice("请先验证浏览器登录，再继续任务。");
     refs.verify.focus();

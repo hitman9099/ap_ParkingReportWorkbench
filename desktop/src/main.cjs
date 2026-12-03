@@ -35,6 +35,7 @@ let closing = false;
 let allowQuit = false;
 let job = null;
 let auth = { status: "unverified", message: "请先验证停车平台浏览器会话。" };
+let cxyunAuth = { status: "unverified", message: "请通过同一个按钮验证智慧停车会话。" };
 
 function readSettings() {
   try {
@@ -62,6 +63,7 @@ function saveSettings() {
 function fullState() {
   return {
     auth,
+    cxyunAuth,
     defaults: {
       outputDir: config.outputDir || defaultOutput,
       workers: config.workers || 1,
@@ -312,8 +314,10 @@ function updateAuth(event) {
     return;
   }
   if (event.type === "auth") {
-    const status = event.status === "verified" ? "verified" : event.status === "verifying" ? "verifying" : "error";
-    auth = { status, message: nonEmptyText(event.message, status === "verified" ? "停车平台会话已验证。" : "停车平台会话需要验证。") };
+    const status = ["verified", "verifying", "rate_limited"].includes(event.status) ? event.status : "error";
+    const state = { status, message: nonEmptyText(event.message, status === "verified" ? "停车平台会话已验证。" : "停车平台会话需要验证。") };
+    if (event.platform === "cxyun") cxyunAuth = state;
+    else auth = state;
   }
 }
 
@@ -329,7 +333,7 @@ function handleJobEvent(event) {
   }
   if (event.type === "issues") job.issues = resultIssues(event.issues);
   if (event.type === "log" && message) appendLog(message, nonEmptyText(event.level, "info"));
-  if (event.type === "auth" && event.status !== "verified") updateAuth(event);
+  if (event.type === "auth") updateAuth(event);
   publish();
 }
 
@@ -401,7 +405,7 @@ function requestCancel() {
 
 function launchJob(input, prior = null) {
   if (action) throw new Error("当前任务正在运行。");
-  if (auth.status !== "verified") throw new Error("请先验证停车平台会话。");
+  if (auth.status !== "verified" && cxyunAuth.status !== "verified") throw new Error("请先验证停车平台会话。");
   action = "run";
   try {
     const request = validateRequest(input);
@@ -464,6 +468,7 @@ function registerIPC() {
     action = "verify";
     try {
       auth = { status: "verifying", message: "正在检查浏览器会话。需要登录时会打开账号验证窗口。" };
+      cxyunAuth = { status: "verifying", message: "正在等待验证智慧停车。" };
       publish();
       const args = ["verify", "--profile", profile, "--interactive"];
       const chromium = browserPath();
@@ -473,6 +478,7 @@ function registerIPC() {
         publish();
       });
       if (auth.status === "verifying") auth = { status: "error", message: "后台工作程序未返回验证结果。" };
+      if (cxyunAuth.status === "verifying") cxyunAuth = { status: "error", message: "后台工作程序未返回智慧停车验证结果。" };
       publish();
       return fullState();
     } finally {

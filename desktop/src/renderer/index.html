@@ -64,6 +64,7 @@
             <div class="auth-body">
               <h2 id="auth-title">验证平台登录</h2>
               <p id="auth-message" role="status">正在读取本机登录状态。</p>
+              <p id="cxyun-auth-message" role="status">智慧停车 · 待验证</p>
             </div>
             <button id="verify-button" class="button button-auth" type="button" disabled>验证浏览器</button>
           </section>
@@ -71,16 +72,25 @@
           <details id="sources-panel" class="sources-panel">
             <summary>
               <span class="sources-title">查询规则与数据来源</span>
-              <span class="sources-platform">利民停车管理平台</span>
+              <span class="sources-platform">利民停车管理平台、智慧停车</span>
             </summary>
             <div class="sources-content">
               <section aria-labelledby="platform-source-title">
-                <h3 id="platform-source-title">线上来源</h3>
+                <h3 id="platform-source-title">利民停车管理平台</h3>
                 <dl class="source-list">
                   <div><dt>平台网址</dt><dd><code>https://s.qcyuns.com/</code></dd></div>
                   <div><dt>记录查询</dt><dd>项目管理 → 项目/编码 → 车场 → 记录查询 → 车辆进出记录</dd></div>
                   <div><dt>报表下载</dt><dd>报表汇总 → 报表导出下载</dd></div>
                   <div id="billing-source" hidden><dt>临停交易金额</dt><dd>报表汇总 → 电子支付账单 → 交易金额</dd></div>
+                </dl>
+              </section>
+              <section aria-labelledby="cxyun-source-title">
+                <h3 id="cxyun-source-title">智慧停车</h3>
+                <dl class="source-list">
+                  <div><dt>适用车场</dt><dd>北街建行门前路外停车场、通州区西门绿洲路外停车场、通州区梨园中路路外停车场</dd></div>
+                  <div><dt>平台网址</dt><dd><code>https://ykt.cxyun.net.cn/#/login</code></dd></div>
+                  <div><dt>车辆进出</dt><dd>车场管理 → 报表查询 → 车辆进出记录。按入场时间逐通道查询，每段最多 16 天。</dd></div>
+                  <div><dt>临停收入</dt><dd>车场管理 → 统计报表 → 收费日报 → 实收金额。每段最多 32 天。</dd></div>
                 </dl>
               </section>
               <section aria-labelledby="local-source-title">
@@ -96,9 +106,9 @@
                 <ul>
                   <li>按台账地块查找项目。起止日期均包含，出入状态留空，逐个查询可选入场通道。</li>
                   <li>台账可提供「项目编号」或「项目编码」列。先核对可用编号和已确认别名，再查简称或关键词。未匹配时记录搜索词、候选和原因。</li>
-                  <li>按车场、通道、日期和条数核验报表。台账时长取已核验出场记录的有效时长，按小时显示两位小数。</li>
+                  <li>按车场、通道、日期和条数核验报表。利民汇总有效出场时长，智慧停车汇总入场时间在查询范围内的有效页面时长，台账均按小时显示两位小数。</li>
                   <li>未找到、无可用通道或导出失败的车场会列出原因。续跑时复用已完成的通道报表。</li>
-                  <li id="unfilled-rules" hidden>日均停车量按已核验的平台查询总条数除以统计天数，入场和出场均计入。按未舍入日均与规划车位数比较判断过饱和。</li>
+                  <li id="unfilled-rules" hidden>利民日均停车量按平台查询总条数除以统计天数。智慧停车三个车场按月总停车时长（小时）除以 30。按未舍入日均与规划车位数比较判断过饱和。</li>
                   <li id="unfilled-income-rule" hidden>实收为临停交易金额加月租金额，预算为实收的 80%。</li>
                 </ul>
               </section>

@@ -15,7 +15,7 @@ import re
 import sys
 from tempfile import TemporaryDirectory
 from threading import Lock, get_ident, local
-from time import monotonic
+from time import monotonic, time as wall_time
 from types import SimpleNamespace
 from unicodedata import normalize
 from zipfile import BadZipFile
@@ -26,6 +26,7 @@ if not getattr(sys, "frozen", False):
 from patchright.sync_api import Error as BrowserError
 from patchright.sync_api import TimeoutError as BrowserTimeout
 
+import cxyun
 from parking_batch import exclusive_output, resolve_roster, save_manifest
 from parking_channel_batch import COMPLETE, TASK_ERRORS, combine_progress, load_progress, open_park, process_park, scope
 from parking_channel_report import FINAL_CHANNELS, HEADERS, KNOWN_CHANNEL_STATES, build_report, reconcile
@@ -55,7 +56,9 @@ ALIASES = (
     ("北京市通州区青少年活动中心停车场", "通州区青少年活动中心停车场", "112825", "青少年活动中心"),
     ("通州区临河里路方恒东景路外停车场", "通州区方恒东景路外停车场", "101378", "方恒东景"),
 )
-CONFIRMED_ISSUES = {"missing", "ambiguous", "lookup_failed", "no_channels", "export_failed", "validation_failed"}
+CONFIRMED_ISSUES = {"missing", "ambiguous", "lookup_failed", "no_channels", "export_failed", "validation_failed",
+                    "rate_limited"}
+CXYUN_COOLDOWN_FILE = "report-cooldown.json"
 RUN_ERRORS = (*TASK_ERRORS, BadZipFile, LoginRequiredError, TypeError, KeyError)
 SECRET_FIELD = re.compile(
     r"(?i)\b(?:authorization|(?:set[-_ ]?)?cookie|(?:access[-_ ]?|refresh[-_ ]?)?token|"
@@ -211,7 +214,7 @@ def project_aliases(names):
     return {name: known[key] for name in names if (key := alias_key(name)) in known}
 
 
-def verify(events, profile, browser, interactive):
+def verify_primary(events, profile, browser, interactive):
     profile.mkdir(parents=True, exist_ok=True)
     with exclusive_output(profile):
         events.send("auth", status="verifying", message="正在验证浏览器登录。")
@@ -231,6 +234,52 @@ def verify(events, profile, browser, interactive):
                 save_snapshot(profile, capture_session(context, page))
         events.send("auth", status="verified", message="浏览器账号验证通过。")
         return 0
+
+
+def check_cxyun_cooldown(profile):
+    path = profile / CXYUN_COOLDOWN_FILE
+    try:
+        until = json.loads(path.read_text(encoding="utf-8"))["until"]
+    except FileNotFoundError:
+        return
+    if until > wall_time():
+        raise cxyun.ReportCooldown(until)
+
+
+def save_cxyun_cooldown(profile, until):
+    write_atomic_json(profile / CXYUN_COOLDOWN_FILE, {"until": until})
+
+
+def verify(events, profile, browser, interactive, platform="both"):
+    secondary = profile / cxyun.PROVIDER
+    primary = 3
+    if platform == "both":
+        events.send("auth", platform=cxyun.PROVIDER, status="verifying", message="正在等待验证智慧停车。")
+        try:
+            primary = verify_primary(events, profile, browser, interactive)
+        except RUN_ERRORS as error:
+            events.send("auth", status="needs_login", message=reason(error))
+    events.send("auth", platform=cxyun.PROVIDER, status="verifying", message="正在检查智慧停车登录。")
+    try:
+        with exclusive_output(secondary):
+            check_cxyun_cooldown(secondary)
+            try:
+                cxyun.verify(secondary, browser, interactive, lambda: events.send(
+                    "auth", platform=cxyun.PROVIDER, status="verifying",
+                    message="请在智慧停车授权窗口输入账号密码，按页面提示完成验证。",
+                ))
+            except cxyun.PortalBusy as error:
+                until = wall_time() + max(cxyun.TASK_COOLDOWN, error.retry_after)
+                save_cxyun_cooldown(secondary, until)
+                raise cxyun.ReportCooldown(until) from None
+    except cxyun.ReportCooldown as error:
+        events.send("auth", platform=cxyun.PROVIDER, status="rate_limited", message=str(error))
+        return 3 if primary else 0
+    except RUN_ERRORS as error:
+        events.send("auth", platform=cxyun.PROVIDER, status="needs_login", message=reason(error))
+        return 3 if primary else 0
+    events.send("auth", platform=cxyun.PROVIDER, status="verified", message="智慧停车的所属车场查询已通过。")
+    return 0
 
 
 def load_request(path):
@@ -301,6 +350,7 @@ def manifest_issues(entries, *, confirmed_only=False):
             "ambiguous": "项目匹配待确认，请核对地块名称和项目编码。",
             "lookup_failed": "项目查询失败，尚未取得可核对的结果。",
             "no_channels": "平台未提供可选的入场通道。",
+            "rate_limited": "智慧停车暂缓查询，请在冷却结束后继续。",
             "unattempted": "尚未检查项目目录。",
             "validation_failed": "车场报表未通过通道汇总核验。",
         }.get(state, "该车场尚未完成导出。")
@@ -426,7 +476,7 @@ def process_queue(events, queue, entries, args, manifest, page, marker, manifest
             return
 
 
-def export_with_sessions(events, profile, browser, entries, args, manifest, workers, marker):
+def export_with_sessions(events, profile, browser, entries, indices, args, manifest, workers, marker):
     check_cancelled(marker)
     started = monotonic()
     counts = CombinedCounts()
@@ -438,18 +488,21 @@ def export_with_sessions(events, profile, browser, entries, args, manifest, work
         require_verified(page)
         snapshot = capture_session(context, page)
         save_snapshot(profile, snapshot)
-        names = [entry["source_name"] for entry in entries]
+        primary = [entries[index] for index in indices]
+        names = [entry["source_name"] for entry in primary]
         aliases = project_aliases(names)
-        for entry in entries:
+        for entry in primary:
             if entry["state"] in COMPLETE and entry.get("project_code") and entry.get("matched_name"):
                 aliases.setdefault(entry["source_name"], entry)
         resolved = resolve_roster(page, names, known_aliases=aliases, project_codes=args.project_codes,
                                   check_cancelled=lambda: check_cancelled(marker))
-        entries[:] = merge_progress(resolved, entries, args)
+        for index, entry in zip(indices, merge_progress(resolved, primary, args), strict=True):
+            entries[index] = entry
         save_manifest(manifest, entries, scope(args))
         events.send("issues", issues=manifest_issues(entries, confirmed_only=True))
         queue = Queue()
-        for index, entry in enumerate(entries):
+        for index in indices:
+            entry = entries[index]
             if entry["state"] == "matched" or (entry["state"] in COMPLETE and needs_billing(entry)):
                 queue.put((index, deepcopy(entry)))
             elif entry["state"] not in COMPLETE:
@@ -491,6 +544,83 @@ def export_with_sessions(events, profile, browser, entries, args, manifest, work
     return {"http": counts.total, "httpPeak": counts.peak, "api": counts.api, "apiPeak": counts.api_peak,
             "elapsedSeconds": round(monotonic() - started, 1), "workersRequested": workers,
             "workers": len(activity.workers), "parksPeak": activity.peak}
+
+
+def export_cxyun(events, profile, browser, entries, indices, args, manifest, marker):
+    profile = profile / cxyun.PROVIDER
+    started = monotonic()
+    traffic = None
+    active = "智慧停车"
+    requests = None
+    paused_until = 0
+
+    def attach(context):
+        nonlocal traffic
+        traffic = cxyun.PortalCounts(context)
+
+    def check():
+        check_cancelled(marker)
+
+    def publish(phase, message):
+        save_manifest(manifest, entries, scope(args))
+        events.send("issues", issues=manifest_issues(entries, confirmed_only=True))
+        events.send("progress", phase=phase, current=active, message=message, **manifest_counts(entries))
+        events.send("log", level="info", message=f"{active} · {message}")
+
+    def mark_unfinished(state, detail):
+        for index in indices:
+            entry = entries[index]
+            if entry["state"] in COMPLETE:
+                if needs_billing(entry):
+                    entry["billing"].update(state="failed", note=detail)
+            elif entry["state"] in {"unattempted", "matched", "export_failed", "validation_failed", "rate_limited"}:
+                entry.update(state=state, note=detail)
+                if state == "rate_limited":
+                    for lane in entry.get("channels", []):
+                        if lane["state"] not in COMPLETE:
+                            lane.update(state=state, note=detail)
+        publish("query", detail)
+
+    check()
+    indices = [index for index in indices if not (
+        entries[index]["state"] in COMPLETE and not needs_billing(entries[index])
+        and cxyun.reusable_park(entries[index], args)
+    )]
+    if not indices:
+        return {}
+    try:
+        with exclusive_output(profile):
+            check_cxyun_cooldown(profile)
+            snapshot = load_snapshot(profile)
+            if not snapshot:
+                raise LoginRequiredError("请点击验证浏览器，完成智慧停车登录后继续。")
+            with cxyun.browser_session(browser, snapshot, on_context=attach) as (context, page):
+                requests = cxyun.ReportRequests(page, check, lambda message: events.send(
+                    "log", level="warning", message=f"{active} · {message}"),
+                    lambda until: save_cxyun_cooldown(profile, until))
+                catalog = cxyun.catalog(page, requests.get)
+                save_snapshot(profile, cxyun.snapshot_session(context, page))
+
+                events.send("auth", platform=cxyun.PROVIDER, status="verified", message="智慧停车登录已验证。")
+                for index in indices:
+                    active = entries[index]["source_name"]
+                    cxyun.process_park(requests.get, catalog, entries[index], args, publish, check, reason)
+    except Cancelled:
+        pass
+    except cxyun.ReportCooldown as error:
+        paused_until = error.until
+        mark_unfinished("rate_limited", str(error))
+    except RUN_ERRORS as error:
+        detail = f"智慧停车 · {reason(error)}"
+        if isinstance(error, LoginRequiredError):
+            events.send("auth", platform=cxyun.PROVIDER, status="needs_login", message=detail)
+        mark_unfinished("export_failed", detail)
+    if traffic is None:
+        stats = {"http": 0, "httpPeak": 0, "api": 0, "apiPeak": 0, "elapsedSeconds": 0, "reportQueries": {}}
+    else:
+        stats = traffic.result(started, requests.calls if requests else {})
+    stats.update(rateLimits=requests.rate_limits if requests else 0, pausedUntil=paused_until)
+    return stats
 
 
 def next_result_paths(folder, source):
@@ -595,6 +725,15 @@ def run(events, request_path):
                 rents = read_rent(rent_path, names)
             stage = "载入任务进度"
             entries = load_progress(manifest, names, args)
+            secondary = [index for index, entry in enumerate(entries) if cxyun.applies(entry["source_name"])]
+            secondary_set = set(secondary)
+            primary = [index for index in range(len(entries)) if index not in secondary_set]
+            for index in secondary:
+                entry = entries[index]
+                if entry.get("provider") != cxyun.PROVIDER:
+                    entries[index] = dict(source_name=entry["source_name"], provider=cxyun.PROVIDER,
+                                          state="unattempted", channels=[], project_code="", matched_name="",
+                                          note="等待查询智慧停车。")
             if rents is not None:
                 for entry in entries:
                     entry.setdefault("billing", {"state": "pending"})
@@ -602,15 +741,36 @@ def run(events, request_path):
             manifest_ready = True
             stage, issue_state = "平台导出", "export_failed"
             try:
-                result["metrics"] = export_with_sessions(events, profile, browser, entries, args, manifest, workers, marker)
+                if primary:
+                    result["metrics"] = export_with_sessions(
+                        events, profile, browser, entries, primary, args, manifest, workers, marker)
             except Cancelled:
                 pass
-            except TASK_ERRORS as error:
+            except (*TASK_ERRORS, LoginRequiredError) as error:
                 counts = manifest_counts(entries)
-                if not counts["completed"] and not counts["channels"]:
+                if not secondary and not counts["completed"] and not counts["channels"]:
                     raise
-                run_issues.append({"name": stage, "state": issue_state, "reason": reason(error)})
+                detail = reason(error)
+                if isinstance(error, LoginRequiredError):
+                    events.send("auth", status="needs_login", message=detail)
+                for index in primary:
+                    if entries[index]["state"] == "unattempted":
+                        entries[index].update(state="export_failed", note=detail)
+                save_manifest(manifest, entries, scope(args))
+                run_issues.append({"name": "利民停车平台导出", "state": issue_state, "reason": detail})
                 events.send("log", level="error", message=finish_message("partial", result, run_issues[-1]))
+            if secondary and not marker.is_file() and (
+                    stats := export_cxyun(events, profile, browser, entries, secondary, args, manifest, marker)):
+                metrics = result["metrics"]
+                for key in ("http", "api", "elapsedSeconds"):
+                    metrics[key] = metrics.get(key, 0) + stats[key]
+                for key in ("httpPeak", "apiPeak"):
+                    metrics[key] = max(metrics.get(key, 0), stats[key])
+                for key in ("workers", "parksPeak"):
+                    working = any(path != "searchLoginPark" for path in stats["reportQueries"])
+                    metrics[key] = max(metrics.get(key, 0), int(working))
+                metrics["cxyun"] = stats
+                metrics["workersRequested"] = workers
             stage, issue_state = "通道汇总", "report_failed"
             report, ledger_path, metrics_path = next_result_paths(folder, source)
             events.send("progress", phase="summary", current="", message="正在生成和核验 Excel，保留已完成记录。",
@@ -659,7 +819,7 @@ def run(events, request_path):
                     status = "partial"
         result.update(manifest_counts(entries))
         if measures is not None:
-            result.update(records=measures["merged_rows"], channels=measures["validated_channels"])
+            result.update(records=measures["merged_rows"], channels=measures["validated_channels"] + measures["zero_channels"])
         result["issues"] = run_issues + manifest_issues(entries) + field_issues
         result["message"] = finish_message(status, result, run_issues[-1] if run_issues else None)
         return publish_result(events, folder, status, result, manifest_ready=manifest_ready)
@@ -675,6 +835,7 @@ def main():
     auth.add_argument("--profile", type=Path, required=True)
     auth.add_argument("--browser")
     auth.add_argument("--interactive", action="store_true")
+    auth.add_argument("--platform", choices=("both", cxyun.PROVIDER), default="both")
     task = commands.add_parser("run", help="执行导出请求")
     task.add_argument("--request", type=Path, required=True)
     args = parser.parse_args()
@@ -683,7 +844,7 @@ def main():
     with redirect_stdout(output):
         try:
             if args.command == "verify":
-                return verify(events, args.profile.resolve(), find_browser(args.browser), args.interactive)
+                return verify(events, args.profile.resolve(), find_browser(args.browser), args.interactive, args.platform)
             return run(events, args.request)
         except RUN_ERRORS as error:
             events.send("error", message=reason(error))
