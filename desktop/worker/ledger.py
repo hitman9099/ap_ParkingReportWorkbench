@@ -177,7 +177,7 @@ def _unfilled_columns(values):
     headers = [_header(value) for value in values]
     issues = [field for field in UNFILLED_HEADERS if headers.count(field) != 1]
     if issues:
-        raise ValueError("未填台账缺少唯一表头：" + "、".join(issues))
+        raise ValueError("已运营停车场台账2缺少唯一表头：" + "、".join(issues))
     return {field: headers.index(field) + 1 for field in UNFILLED_HEADERS}
 
 
@@ -786,7 +786,7 @@ def _render_unfilled_review(sheet, issues, income, platform_counts, cxyun_minute
     for row in range(sheet.max_row - 2, sheet.max_row + 1):
         sheet.cell(row, 2).number_format = HOURS_FORMAT
     _append(sheet, ("实收需要两项金额均已核对。缺项地块的收入保留原值，预算按实收的 80% 计算。",))
-    _section(sheet, "未填台账字段异常", ("地块名称", "台账行号", "影响字段", "待核对原因"),
+    _section(sheet, "已运营停车场台账2字段异常", ("地块名称", "台账行号", "影响字段", "待核对原因"),
              [(item["name"], item["row"], item["fields"], item["reason"]) for item in issues])
 
 

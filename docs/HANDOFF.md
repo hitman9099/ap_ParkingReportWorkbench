@@ -24,13 +24,13 @@ git log -4 --oneline --decorate
 | 改智慧停车的三个指定车场、分段和收费日报 | [`desktop/worker/cxyun.py`](../desktop/worker/cxyun.py) 与 [`desktop/worker/main.py`](../desktop/worker/main.py) 中的 `export_cxyun`。明细按入场日期校核，工作簿格式由 `parking_channel_report.py` 和 `ledger.py` 管理。 |
 | 改平台目录和车场匹配 | [`parking_batch.py`](../parking_batch.py) 的 `read_catalog`、`resolve_roster`，以及 [`parking_batch_match.py`](../parking_batch_match.py) 的 `match_catalog`、`search_keywords`。桌面的已确认别名在 `desktop/worker/main.py` 的 `ALIASES`。 |
 | 改通道筛选、提交、下载和平台等待 | [`parking_channel_batch.py`](../parking_channel_batch.py) 的 `process_park`、`read_channels`、`query_channel`，以及 [`parking_export.py`](../parking_export.py) 的 `export_park`、`wait_for_report`。 |
-| 改未填台账的临停交易金额与月租 | [`desktop/worker/billing.py`](../desktop/worker/billing.py) 的 `read_temporary_amount`，以及 [`desktop/worker/ledger.py`](../desktop/worker/ledger.py) 的 `read_rent`、`_write_unfilled`。 |
+| 改「已运营停车场台账2」的临停交易金额与月租 | [`desktop/worker/billing.py`](../desktop/worker/billing.py) 的 `read_temporary_amount`，以及 [`desktop/worker/ledger.py`](../desktop/worker/ledger.py) 的 `read_rent`、`_write_unfilled`。 |
 | 改报表校核、分钟换算、异常明细及公式保留 | [`parking_workbook.py`](../parking_workbook.py)、[`parking_channel_report.py`](../parking_channel_report.py) 和 [`desktop/worker/ledger.py`](../desktop/worker/ledger.py)。 |
 | 依赖、版本和打包 | [`requirements-build.txt`](../requirements-build.txt)、[`desktop/package.json`](../desktop/package.json)、[`desktop/package-lock.json`](../desktop/package-lock.json)、[`desktop/build.ps1`](../desktop/build.ps1)。 |
 
 `parking_batch.py`、`parking_export.py` 的独立命令保留旧的出场口径和默认日期。`parking_channel_batch.py` 的独立命令仍从 TXT 名单读取地块。桌面流程从界面传入 Excel 台账和日期，复用共用模块的函数。新增桌面能力时需验证 `desktop/worker/main.py run --request` 入口。
 
-工作程序请求由 Electron 写成临时 JSON，含 `ledger`、`outputDir`、`profile`、`start`、`end` 和 `workers`，可带 `browser`、`cancelFile`。 `business` 为 `operated` 或 `unfilled`，缺省按 `operated` 处理。 `unfilled` 另需 `rent` 指向月租明细。旧历史也按 `operated` 分类。取消标记须位于任务目录。进度和结果由 `progress`、`issues`、`log`、`auth`、`result` 等事件传回界面。新增 IPC 时，同时核对 preload 暴露接口、主进程对本地页面来源的校验和任务文件路径范围。
+工作程序请求由 Electron 写成临时 JSON，含 `ledger`、`outputDir`、`profile`、`start`、`end` 和 `workers`，可带 `browser`、`cancelFile`。 `business` 为 `operated` 或 `unfilled`，缺省按 `operated` 处理。「已运营停车场台账2」使用 `unfilled`，另需 `rent` 指向月租明细。缺少业务标识的旧历史按 `operated` 分类。取消标记须位于任务目录。进度和结果由 `progress`、`issues`、`log`、`auth`、`result` 等事件传回界面。新增 IPC 时，同时核对 preload 暴露接口、主进程对本地页面来源的校验和任务文件路径范围。
 
 ## 业务流程和边界
 
@@ -42,15 +42,15 @@ git log -4 --oneline --decorate
 
 `_duplicate_group` 将相同订单号作为复核线索。只有项目、车牌、入场时间、出入场通道一致且各行都有有效出场记录时，才建议保留最晚出场并列出拟扣减分钟。汇总主值保留原报表口径。调整扣减规则属于业务口径变更，须有用户依据。
 
-未填台账的日均停车量使用每个车场已核验的各入场通道平台查询总条数之和，除以含首尾的统计天数。入场和出场都计入。以通道核对表为计数依据，并核对明细实际行数。同一通道只计一次，通道未全部核验的地块列为待核对。过饱和按未舍入的日均停车量与规划车位数比较。
+「已运营停车场台账2」中，利民车场的日均停车量使用各入场通道已核验的平台查询总条数之和，除以含首尾的统计天数。入场和出场都计入。以通道核对表为计数依据，并核对明细实际行数。同一通道只计一次，通道未全部核验的地块列为待核对。过饱和按未舍入的日均停车量与规划车位数比较。
 
-未填台账独立核验月租人数、月租金额和临停交易金额。两项金额均有效时写入实收，预算按实收的 80% 计算。显式零值按零处理，缺项保留原值并记录原因。泊位利用率沿用源表公式。
+「已运营停车场台账2」独立核验月租人数、月租金额和临停交易金额。两项金额均有效时写入实收，预算按实收的 80% 计算。显式零值按零处理，缺项保留原值并记录原因。泊位利用率沿用源表公式。
 
 ## 任务、续跑与性能
 
 - 新建任务会清除上次的台账、日期、任务结果和日志显示，保留输出目录与并行数偏好。单日以日期、多日以 `开始至结束` 建新目录，同范围重复任务创建 `_02` 等新路径。历史续跑保留原台账、日期和任务目录，校验名单和查询范围后复用已核验通道。新输出文件加 `_续跑`、`_续跑_02` 等后缀。
 - 共享项目目录每次任务读取一次，并对照平台总数核验。待核对地块最多补查一个已知编号和两个简称或关键词，编号确认后结束补查。任务内复用相同搜索词的结果，包括已核验的空结果。逐页读取有明确上限，分页不完整按查询失败处理。查找请求计入 `请求统计*.json`。导出车场并发上限为 4，队列只分发尚待处理的车场。辅助会话采用独立 Chromium 配置并顺序启动，同一车场各通道串行。辅助会话启动失败时，剩余正常会话继续，单个会话连续两处导出失败后会停止消费队列。
-- 未填台账一次读取月租文件，并在每个待查车场的现有页面查询电子支付账单。平台初始化账单页面会自动加载，应用只提交一次明确筛选的账单请求，不逐页读取或轮询。查询等待上限 15 秒，核验平台的交易金额与交易笔数卡片和本次查询响应。持久化每个车场的已核验金额与状态，同范围同项目续跑只重查待核对账单。中途错误独立记录，通道任务继续执行。线上请求和峰值纳入 `请求统计*.json`。
+- 「已运营停车场台账2」一次读取月租文件，并在每个待查车场的现有页面查询电子支付账单。平台初始化账单页面会自动加载，应用只提交一次明确筛选的账单请求，不逐页读取或轮询。查询等待上限 15 秒，核验平台的交易金额与交易笔数卡片和本次查询响应。持久化每个车场的已核验金额与状态，同范围同项目续跑只重查待核对账单。中途错误独立记录，通道任务继续执行。线上请求和峰值纳入 `请求统计*.json`。
 - 报表任务用车场、日期、状态和入场通道计算 `.pending` 键，提交前落盘。续跑优先找原提交，按车场、提交时间和已知报表 ID 区分候选。报表页先读现状，随后按 4、8、16、24、24 秒延迟至多刷新五次，单次等待上限 120 秒，离开页面时立即停止。条数不符时最多重新查询一次，核对后继续处理原报表任务。多份候选无法唯一匹配时保留失败及原因。一般查询或提交等待 15 秒，下载等待 45 秒。下载先用临时文件校验，再保存正式原始报表。
 - 查看进度时优先读任务目录的 `入场通道导出进度.json`。结果保存在 `任务结果.json`，启动时由 Electron 用它恢复未正常刷新到历史的终态。`partial` 显示为「已完成（有问题）」，可以和已完成车场数同时查看；`error`、`cancelled` 分别表示失败和停止。只有历史提示可续跑时才续跑。取消通过当前任务的标记在检查点生效，已保存的结果可继续使用。
 - 性能证据以 `请求统计*.json` 为准。`workersRequested` 是配置，`workers` 是实际处理过车场的线程数，`parksPeak` 是车场并行峰值；`http`／`api` 与 `httpPeak`／`apiPeak` 为浏览器监听到的平台请求数和峰值，`elapsedSeconds` 包含平台阶段，`totalElapsedSeconds` 还包含本地 Excel 汇总。这些字段不包含平台数据库计数。需要比较速度时使用相同账号权限、日期、车场和通道，分开运行、独立目录，核对最终结果一致后再比较。保持现有正式任务独立运行，并注明未测的线上多人负载、SQL 和缓存数据。
@@ -71,7 +71,7 @@ git log -4 --oneline --decorate
 - 一个验证按钮发送两套独立的 `auth` 状态，智慧停车事件带 `platform: "cxyun"`。在官方 HTTPS 窗口手动完成验证，随后于后台用车场目录确认权限。两套会话分别保存，智慧停车快照位于 `browser/cxyun`，由 Windows DPAPI 保护。单个平台验证失败时，另一个已验证平台的工作可继续。
 - `cxyun.SITES` 定义三个指定车场。按当前账号可访问的目录确认名称，匹配失败时记录原因。智慧停车的项目标识使用 `CXYUN-` 前缀区分来源。
 - 每任务读取一次智慧停车所属车场目录并复用，处理到每个车场时查询一次入场通道。车辆进出记录按 16 天分段，每通道逐页读取，页大小 100，每段至多 1,000 页，核验页总数、停车记录号、车场、通道和入场时间。续跑复用已通过校核的通道工作簿；失败通道从首段重新核对。
-- 未填台账每车场每 32 天分段查询一次收费日报，校核车场和日期并累加「实收金额」。保留已通过的分段金额，续跑仅查缺段。每段收费日报的核验条数指日报日期行数。
+- 「已运营停车场台账2」每车场每 32 天分段查询一次收费日报，校核车场和日期并累加「实收金额」。保留已通过的分段金额，续跑仅查缺段。每段收费日报的核验条数指日报日期行数。
 - 智慧停车目录、通道、车辆分页和收费日报共用串行请求节奏。每个请求结束后至少等待 2 秒，单请求最多等待 16 秒。遇到明确限流时，保存截止时间并暂停 60 秒，整次任务最多重试一次，之后请求间隔至少 5 秒。若平台的 `Retry-After` 超过 60 秒，本轮直接暂停。再次限流时停止这一平台的后续请求，至少冷却 5 分钟，并遵守更长的 `Retry-After`。这些间隔是客户端策略，平台的真实阈值尚未公布。
 - 冷却截止时间保存在本机智慧停车配置目录的 `report-cooldown.json`。验证与续跑均先读截止时间，再决定是否联系平台。界面和工作簿记录受影响车场及最早续跑时间。完成并通过本地校验的车场直接复用，无须重新查询目录中的对应车场或通道。零条停止分页，取消在等待和请求边界检查。
 - `请求统计*.json` 内的 `cxyun` 记录智慧停车的实际 HTTP、API 和峰值，`reportQueries` 记录目录、通道、车辆分页及收费日报查询数，含失败与重试。另记录 `rateLimits` 和 `pausedUntil`。浏览器初始化的请求单列在总数和峰值中。平台内部 SQL、缓存命中和多人负载需另行测量。

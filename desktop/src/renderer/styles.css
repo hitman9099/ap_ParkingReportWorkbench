@@ -207,7 +207,7 @@ button, input, select, [tabindex="0"] {
   background: var(--blue);
 }
 
-.nav-tag, .nav-count {
+.nav-count {
   justify-self: end;
   padding: 1px 5px;
   border-radius: 4px;
@@ -215,17 +215,14 @@ button, input, select, [tabindex="0"] {
   color: var(--muted);
   font-size: 11px;
   line-height: 1.4;
-}
-
-.nav-button[aria-current="page"] :is(.nav-tag, .nav-count) {
-  background: #d2e6f5;
-  color: #144c76;
-}
-
-.nav-count {
   min-width: 21px;
   text-align: center;
   font-variant-numeric: tabular-nums;
+}
+
+.nav-button[aria-current="page"] .nav-count {
+  background: #d2e6f5;
+  color: #144c76;
 }
 
 .main {
@@ -874,7 +871,7 @@ progress::-webkit-progress-value { background: var(--blue); }
   .nav-group { padding: 0; border: 0; }
   .nav-heading { display: none; }
   .nav-button { grid-template-columns: 16px auto auto; width: auto; min-height: 36px; }
-  .nav-button:not(:has(.nav-tag, .nav-count:not([hidden]))) { grid-template-columns: 16px auto; }
+  .nav-button:not(:has(.nav-count:not([hidden]))) { grid-template-columns: 16px auto; }
 }
 
 @media (max-width: 580px) {
