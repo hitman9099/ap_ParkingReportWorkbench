@@ -217,19 +217,22 @@ def project_aliases(names):
 def verify_primary(events, profile, browser, interactive):
     profile.mkdir(parents=True, exist_ok=True)
     with exclusive_output(profile):
-        events.send("auth", status="verifying", message="正在验证浏览器登录。")
         snapshot = load_snapshot(profile)
         try:
-            with open_session(profile, browser, snapshot) as (context, page):
+            if interactive and snapshot is None:
+                raise LoginRequiredError("利民停车需要首次登录验证。")
+            events.send("auth", status="verifying", message="正在验证浏览器登录。")
+            with open_session(profile, browser, snapshot, verifying=True) as (context, page):
                 require_verified(page)
                 save_snapshot(profile, capture_session(context, page))
-        except LoginRequiredError as error:
+        except (LoginRequiredError, BrowserTimeout) as error:
             if not interactive:
                 events.send("auth", status="needs_login", message=reason(error))
                 return 3
-            events.send("auth", status="verifying", message="请在弹出的浏览器中输入账号密码并完成人工验证。")
+            events.send("auth", status="verifying", message="正在打开利民停车登录窗口。请在官方页面完成登录和人工验证。")
             snapshot = capture_interactive(profile, browser)
-            with open_session(profile, browser, snapshot) as (context, page):
+            events.send("auth", status="verifying", message="正在确认利民停车项目目录。")
+            with open_session(profile, browser, snapshot, verifying=True) as (context, page):
                 require_verified(page)
                 save_snapshot(profile, capture_session(context, page))
         events.send("auth", status="verified", message="浏览器账号验证通过。")

@@ -147,7 +147,7 @@ def sign_in_with_qr(page, show_qr):
 
 @contextmanager
 def platform_session(profile, *, executable_path=None, storage_state=None, tab_session_state=None, headless=True,
-                     on_context=None):
+                     on_context=None, launch_timeout=None, restore_tabs=True):
     profile = Path(profile).expanduser().resolve()
     options = {
         "headless": headless,
@@ -164,7 +164,12 @@ def platform_session(profile, *, executable_path=None, storage_state=None, tab_s
             "viewport": {"width": 1600, "height": 900},
         },
     }
-    options["extra_flags"] = ["--restore-last-session"] if headless else ["--window-size=1600,1000"]
+    if launch_timeout is not None:
+        options["additional_args"]["timeout"] = launch_timeout
+    if not headless:
+        options["extra_flags"] = ["--window-size=1600,1000"]
+    elif restore_tabs:
+        options["extra_flags"] = ["--restore-last-session"]
     if executable_path is not None:
         options["executable_path"] = str(Path(executable_path).expanduser().resolve())
     if storage_state is not None and not isinstance(storage_state, dict):
