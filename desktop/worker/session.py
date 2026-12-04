@@ -29,7 +29,7 @@ from parking_scrapling_session import (
 
 SESSION_FILE = "verified-session.dpapi"
 DPAPI_NO_UI = 0x01
-VERIFY_BROWSER_START_MS = 30_000
+BROWSER_START_TIMEOUT_MS = 30_000
 
 
 class Blob(ctypes.Structure):
@@ -81,12 +81,12 @@ def find_browser(explicit=None):
     return None
 
 
-def open_session(profile, browser, snapshot=None, *, headless=True, on_context=None, verifying=False):
+def open_session(profile, browser, snapshot=None, *, headless=True, on_context=None):
     snapshot = snapshot or {}
     return platform_session(
         profile, executable_path=browser, storage_state=snapshot.get("state"),
         tab_session_state=snapshot.get("tab"), headless=headless, on_context=on_context,
-        launch_timeout=VERIFY_BROWSER_START_MS if verifying else None, restore_tabs=not verifying,
+        launch_timeout=BROWSER_START_TIMEOUT_MS, restore_tabs=False,
     )
 
 
@@ -155,7 +155,7 @@ def save_snapshot(profile, snapshot):
 
 
 def capture_interactive(profile, browser):
-    with open_session(profile, browser, headless=False, verifying=True) as (context, page):
+    with open_session(profile, browser, headless=False) as (context, page):
         deadline = monotonic() + MANUAL_LOGIN_TIMEOUT_MS / 1000
         menu = project_menu(page)
         try:

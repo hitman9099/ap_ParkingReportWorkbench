@@ -59,8 +59,18 @@ const refs = {
   workPane: byId("work-pane"),
   navUnfilled: byId("nav-unfilled"),
   navHistory: byId("nav-history"),
+  navWisdom: byId("nav-wisdom"),
   exportView: byId("export-view"),
   historyView: byId("history-view"),
+  wisdomView: byId("wisdom-view"),
+  wisdomTitle: byId("wisdom-title"),
+  wisdomForm: byId("wisdom-form"),
+  wisdomFields: byId("wisdom-fields"),
+  wisdomManual: byId("wisdom-manual"),
+  wisdomMode: byId("wisdom-mode"),
+  wisdomSites: byId("wisdom-sites"),
+  wisdomSave: byId("wisdom-save"),
+  wisdomFeedback: byId("wisdom-feedback"),
   exportTitle: byId("export-title"),
   exportDescription: byId("export-description"),
   historyTitle: byId("history-title"),
@@ -174,6 +184,7 @@ let issueSignature = null;
 let announceSignature = null;
 let displayedRun = null;
 let business = "operated";
+let wisdomDraftDirty = false;
 const busy = new Set();
 const businessLabels = {
   operated: "已运营停车场台账",
@@ -219,7 +230,11 @@ function authStatus() {
 }
 
 function somePlatformVerified() {
-  return authStatus() === "verified" || snapshot.cxyunAuth?.status === "verified";
+  return authStatus() === "verified" || (wisdomEnabled() && snapshot.cxyunAuth?.status === "verified");
+}
+
+function wisdomEnabled() {
+  return !snapshot.wisdom || (!snapshot.wisdom.manual && snapshot.wisdom.sites.length > 0);
 }
 
 function jobActive() {
@@ -254,21 +269,26 @@ function setBadge(element, label, tone) {
 
 function showNotice(message = "") {
   const detail = clean(message);
-  refs.notice.hidden = !detail;
-  setText(refs.notice, detail);
+  const inWisdomSettings = !refs.wisdomView.hidden;
+  refs.notice.hidden = !detail || inWisdomSettings;
+  setText(refs.notice, inWisdomSettings ? "" : detail);
+  setText(refs.wisdomFeedback, inWisdomSettings ? detail : "");
+  refs.wisdomFeedback.dataset.error = String(inWisdomSettings && Boolean(detail));
 }
 
 function showView(view, mode = business) {
   business = mode;
   const history = view === "history";
+  const wisdom = view === "wisdom";
   const unfilled = business === "unfilled";
-  refs.exportView.hidden = history;
+  refs.exportView.hidden = history || wisdom;
   refs.historyView.hidden = !history;
-  refs.navWorkspace.removeAttribute("aria-current");
-  refs.navUnfilled.removeAttribute("aria-current");
-  refs.navHistory.removeAttribute("aria-current");
+  refs.wisdomView.hidden = !wisdom;
+  for (const button of [refs.navWorkspace, refs.navUnfilled, refs.navHistory, refs.navWisdom]) {
+    button.removeAttribute("aria-current");
+  }
   const selected = unfilled ? refs.navUnfilled : refs.navWorkspace;
-  (history ? refs.navHistory : selected).setAttribute("aria-current", "page");
+  (history ? refs.navHistory : wisdom ? refs.navWisdom : selected).setAttribute("aria-current", "page");
   setText(refs.exportTitle, businessLabels[business]);
   setText(refs.exportDescription, unfilled ? "按地块汇总停车时长、临停账单和月租明细。"
     : "按台账地块查找车场，生成通道报表和校核版台账。");
@@ -278,7 +298,7 @@ function showView(view, mode = business) {
   refs.unfilledIncomeRule.hidden = !unfilled;
   renderConfig();
   refs.workPane.scrollTop = 0;
-  (history ? refs.historyTitle : refs.exportTitle).focus({ preventScroll: true });
+  (history ? refs.historyTitle : wisdom ? refs.wisdomTitle : refs.exportTitle).focus({ preventScroll: true });
 }
 
 function appendDirectory(parent, child) {
@@ -300,7 +320,8 @@ function renderSources() {
 
 function renderConfig() {
   const status = authStatus();
-  const second = snapshot.cxyunAuth?.status || "unverified";
+  const useWisdom = wisdomEnabled();
+  const second = useWisdom ? snapshot.cxyunAuth?.status || "unverified" : "disabled";
   const primaryMessage = clean(snapshot.auth?.message);
   const secondaryMessage = clean(snapshot.cxyunAuth?.message);
   const [label, primaryTone, message, verifyLabel] = authLabels[status];
@@ -309,16 +330,20 @@ function renderConfig() {
   };
   const waiting = status === "verifying" || second === "verifying";
   const both = status === "verified" && second === "verified";
-  const tone = waiting ? "working" : both ? "success" : somePlatformVerified() ? "warning" : primaryTone;
+  const tone = waiting ? "working" : both ? "success" : useWisdom && somePlatformVerified() ? "warning" : primaryTone;
   refs.shellAuth.dataset.tone = tone;
-  setText(refs.shellAuthText, waiting ? "正在验证登录" : both ? "两个平台已验证" : somePlatformVerified() ? "1 / 2 平台已验证" : label);
+  setText(refs.shellAuthText, waiting ? "正在验证登录" : both ? "两个平台已验证"
+    : useWisdom && somePlatformVerified() ? "1 / 2 平台已验证" : label);
   refs.authPanel.dataset.tone = tone;
   setText(refs.authMessage, `利民停车 · ${secondLabel[status] || "待验证"} · ${primaryMessage || message}`);
-  setText(refs.cxyunAuthMessage, `智慧停车 · ${secondLabel[second] || "待验证"}${secondaryMessage ? " · " + secondaryMessage : ""}`);
+  setText(refs.cxyunAuthMessage, useWisdom
+    ? `智慧停车 · ${secondLabel[second] || "待验证"}${secondaryMessage ? " · " + secondaryMessage : ""}`
+    : snapshot.wisdom?.manual ? "智慧停车 · 手动填报" : "智慧停车 · 查询名单为空");
   setText(refs.verify, waiting ? "验证中…" : somePlatformVerified() ? "重新验证" : verifyLabel);
   refs.verify.disabled = status === "loading" || waiting ||
-    busy.has("verify") || busy.has("new-export") || jobActive();
-  const usable = somePlatformVerified() && !waiting && !jobActive() && !busy.has("new-export");
+    busy.has("verify") || busy.has("new-export") || busy.has("save-wisdom") || jobActive();
+  const usable = somePlatformVerified() && !waiting && !jobActive() &&
+    !busy.has("new-export") && !busy.has("save-wisdom");
   refs.config.disabled = !usable;
   if (jobActive()) {
     setBadge(refs.configStatus, "任务运行中", "working");
@@ -340,7 +365,7 @@ function renderConfig() {
   let hint = "";
   if (jobActive()) {
     hint = "当前任务结束后可新建导出。";
-  } else if (status !== "verified") {
+  } else if (!somePlatformVerified()) {
     hint = "验证登录后可开始设置。";
   } else if (!refs.ledger.value) {
     hint = "请选择台账文件。";
@@ -358,6 +383,15 @@ function renderConfig() {
   refs.pickRent.disabled = busy.has("rent");
   refs.pickOutput.disabled = busy.has("output");
   renderSources();
+  const wisdom = snapshot.wisdom;
+  refs.wisdomFields.disabled = !wisdom || waiting || busy.has("verify") || busy.has("save-wisdom") || jobActive();
+  refs.wisdomSave.disabled = !wisdomDraftDirty;
+  if (wisdom) {
+    refs.wisdomManual.checked = wisdom.manual;
+    setText(refs.wisdomMode, wisdom.manual ? "已开启手动填报，智慧停车网站查询已停用。"
+      : "已关闭手动填报，从智慧停车网站获取名单内的数据。");
+    if (!wisdomDraftDirty) refs.wisdomSites.value = wisdom.sites.join("\n");
+  }
 }
 
 function currentLabel(value) {
@@ -785,9 +819,37 @@ async function selectPath(action, picker, input) {
   });
 }
 
-refs.navWorkspace.addEventListener("click", () => newExport("operated"));
-refs.navUnfilled.addEventListener("click", () => newExport("unfilled"));
+function selectWorkspace(mode) {
+  if (!refs.wisdomView.hidden && mode === business) showView("workspace");
+  else void newExport(mode);
+}
+
+refs.navWorkspace.addEventListener("click", () => selectWorkspace("operated"));
+refs.navUnfilled.addEventListener("click", () => selectWorkspace("unfilled"));
 refs.navHistory.addEventListener("click", () => showView("history"));
+refs.navWisdom.addEventListener("click", () => showView("wisdom"));
+refs.wisdomSites.addEventListener("input", () => {
+  wisdomDraftDirty = true;
+  showNotice();
+  renderConfig();
+});
+refs.wisdomForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (refs.wisdomFields.disabled || refs.wisdomSave.disabled) return;
+  const sites = refs.wisdomSites.value.split("\n").map((name) => name.trim()).filter(Boolean);
+  if (await perform("save-wisdom", () => api.saveWisdom({ manual: snapshot.wisdom.manual, sites }))) {
+    wisdomDraftDirty = false;
+    setText(refs.wisdomFeedback, "名单已保存。");
+    renderConfig();
+  }
+});
+refs.wisdomManual.addEventListener("change", async () => {
+  if (refs.wisdomFields.disabled) return;
+  const manual = refs.wisdomManual.checked;
+  if (await perform("save-wisdom", () => api.saveWisdom({ manual, sites: snapshot.wisdom.sites }))) {
+    setText(refs.wisdomFeedback, "设置已保存。");
+  }
+});
 refs.newFromHistory.addEventListener("click", () => newExport(refs.historyBusiness.value || business));
 refs.historyBusiness.addEventListener("change", renderHistory);
 refs.verify.addEventListener("click", () => perform("verify", () => api.verify()));

@@ -4,7 +4,7 @@ import os
 import re
 import sys
 import warnings
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from getpass import GetPassWarning, getpass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -29,6 +29,10 @@ MANUAL_LOGIN_TIMEOUT_MS = 360_000
 
 class LoginRequiredError(RuntimeError):
     """The browser session needs user-provided authentication."""
+
+
+class BrowserStartTimeout(BrowserTimeout):
+    """Chromium did not become ready before the launch deadline."""
 
 
 def check_platform_origin(page):
@@ -177,7 +181,13 @@ def platform_session(profile, *, executable_path=None, storage_state=None, tab_s
         if not storage_state.is_file():
             raise LoginRequiredError("指定的登录会话文件不存在。")
 
-    with StealthySession(**options) as session:
+    with ExitStack() as stack:
+        try:
+            session = stack.enter_context(StealthySession(**options))
+        except BrowserTimeout:
+            if launch_timeout is None:
+                raise
+            raise BrowserStartTimeout(f"利民浏览器启动超时（{launch_timeout / 1000:g} 秒），尚未进入平台页面。") from None
         context = session.context
         if on_context is not None:
             on_context(context)

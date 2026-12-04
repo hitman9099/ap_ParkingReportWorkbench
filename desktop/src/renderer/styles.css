@@ -34,13 +34,13 @@ body {
   line-height: 1.45;
 }
 
-button, input, select { font: inherit; }
+button, input, select, textarea { font: inherit; }
 button { color: inherit; }
 button:enabled { cursor: pointer; }
 button:disabled { cursor: default; }
 h1, h2, h3, p, dl, dd, ol { margin: 0; }
 
-button, input, select, [tabindex="0"] {
+button, input, select, textarea, [tabindex="0"] {
   outline-offset: 3px;
 }
 
@@ -410,6 +410,63 @@ fieldset { padding: 0; margin: 0; min-width: 0; border: 0; }
 
 .field-hint { color: var(--muted); font-size: 12px; line-height: 1.45; }
 .field .field-hint, .date-fieldset .field-hint { margin-top: 6px; }
+
+.wisdom-settings { max-width: 720px; padding: 20px; }
+.wisdom-fields { min-inline-size: 0; border: 0; margin: 0; padding: 0; display: grid; gap: 20px; }
+.wisdom-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--line);
+}
+.wisdom-switch-title { display: block; font-weight: 680; margin-bottom: 4px; }
+.wisdom-switch {
+  appearance: none;
+  display: grid;
+  align-items: center;
+  flex: 0 0 44px;
+  width: 44px;
+  height: 24px;
+  padding: 3px;
+  margin: 0;
+  border: 1px solid var(--muted);
+  border-radius: 20px;
+  background: var(--surface-muted);
+  cursor: pointer;
+}
+.wisdom-switch::before {
+  content: "";
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.wisdom-switch:checked { background: var(--blue); border-color: var(--blue); }
+.wisdom-switch:checked::before { justify-self: end; background: var(--surface); }
+.wisdom-switch:disabled { opacity: .65; cursor: default; }
+.wisdom-fields textarea {
+  display: block;
+  width: 100%;
+  min-height: 146px;
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-dark);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  resize: vertical;
+}
+.wisdom-fields textarea:disabled { background: var(--surface-muted); }
+.wisdom-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+#wisdom-feedback[data-error="true"] { color: var(--red); }
+
+@media (forced-colors: active) {
+  .wisdom-switch:checked { background: Highlight; border-color: Highlight; }
+  .wisdom-switch::before { background: ButtonText; }
+  .wisdom-switch:checked::before { background: HighlightText; }
+}
 .date-fieldset .field-hint { color: var(--red); }
 
 .path-field, .date-range {

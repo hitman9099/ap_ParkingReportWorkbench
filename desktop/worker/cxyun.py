@@ -28,11 +28,6 @@ PROVIDER = "cxyun"
 ORIGIN = "https://ykt.cxyun.net.cn"
 HOST = "ykt.cxyun.net.cn"
 LOCAL_HANDOFF = ORIGIN + "/__anping_local_session__"
-SITES = frozenset({
-    "北街建行门前路外停车场",
-    "通州区西门绿洲路外停车场",
-    "通州区梨园中路路外停车场",
-})
 CATALOG = "/api/updown/baseSelect/searchLoginPark"
 GATES = "/api/updown/baseParkGate/getSelectInParkGate"
 VEHICLES = "/api/updown/static/searchPageInOutRecords"
@@ -41,6 +36,7 @@ PAGE_SIZE = 100
 MAX_PAGES = 1000
 MIN_QUERY_INTERVAL = 2
 RECOVERY_INTERVAL = 5
+MAX_RETRIES = 3
 FIRST_COOLDOWN = 60
 TASK_COOLDOWN = 300
 VEHICLE_DAYS = 16
@@ -55,10 +51,10 @@ class PortalBusy(ValueError):
 
 
 class ReportCooldown(RuntimeError):
-    def __init__(self, until):
+    def __init__(self, until, detail=""):
         self.until = until
         ready_at = datetime.fromtimestamp(until, CHINA_TIME).strftime("%m-%d %H:%M:%S")
-        super().__init__(f"智慧停车报表查询已暂停。请在北京时间 {ready_at} 后继续未完成项。")
+        super().__init__(f"{detail}智慧停车报表查询已暂停。请在北京时间 {ready_at} 后继续未完成项。")
 
 
 def retry_delay(header):
@@ -77,10 +73,6 @@ def retry_delay(header):
 
 def name_key(value):
     return "".join(normalize("NFKC", str(value or "")).split())
-
-
-def applies(name):
-    return name_key(name) in SITES
 
 
 def periods(start, end, limit):
@@ -197,19 +189,22 @@ class ReportRequests:
     def get(self, path, params):
         if self.paused_until:
             raise ReportCooldown(self.paused_until)
-        for _ in range(2):
+        for _ in range(MAX_RETRIES + 1):
             try:
                 return self.send(path, params)
             except PortalBusy as error:
                 self.rate_limits += 1
-                if self.rate_limits > 1 or error.retry_after > FIRST_COOLDOWN:
-                    delay = max(TASK_COOLDOWN if self.rate_limits > 1 else FIRST_COOLDOWN, error.retry_after)
+                if self.rate_limits > MAX_RETRIES or error.retry_after > FIRST_COOLDOWN:
+                    exhausted = self.rate_limits > MAX_RETRIES
+                    delay = max(TASK_COOLDOWN if exhausted else FIRST_COOLDOWN, error.retry_after)
                     self.paused_until = wall_time() + delay
                     self.save_cooldown(self.paused_until)
-                    raise ReportCooldown(self.paused_until) from None
+                    detail = f"智慧停车报表查询限流，已用完 {MAX_RETRIES} 次重试。" if exhausted else ""
+                    raise ReportCooldown(self.paused_until, detail) from None
                 delay = FIRST_COOLDOWN
                 self.save_cooldown(wall_time() + delay)
-                self.notice(f"智慧停车提示操作频繁，当前会话暂停 {delay} 秒。恢复后只重试当前请求一次。")
+                self.notice(f"智慧停车提示操作频繁，暂停 {delay} 秒后重试当前请求"
+                            f"（第 {self.rate_limits}/{MAX_RETRIES} 次）。")
                 self.interval = RECOVERY_INTERVAL
                 self.wait(monotonic() + delay)
 

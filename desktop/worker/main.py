@@ -1,7 +1,7 @@
 """JSON-lines sidecar for the Windows parking ledger client."""
 
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout
 from copy import deepcopy
@@ -31,7 +31,7 @@ from parking_batch import exclusive_output, resolve_roster, save_manifest
 from parking_channel_batch import COMPLETE, TASK_ERRORS, combine_progress, load_progress, open_park, process_park, scope
 from parking_channel_report import FINAL_CHANNELS, HEADERS, KNOWN_CHANNEL_STATES, build_report, reconcile
 from parking_export import RequestCounts
-from parking_scrapling_session import LOCAL_SESSION_HANDOFF, LoginRequiredError
+from parking_scrapling_session import BrowserStartTimeout, LOCAL_SESSION_HANDOFF, LoginRequiredError
 from session import (
     capture_interactive,
     capture_session,
@@ -58,6 +58,8 @@ ALIASES = (
 )
 CONFIRMED_ISSUES = {"missing", "ambiguous", "lookup_failed", "no_channels", "export_failed", "validation_failed",
                     "rate_limited"}
+SUPPLEMENTARY_STATES = {"missing", "ambiguous", "lookup_failed", "no_channels", "export_failed", "validation_failed"}
+DEFAULT_WISDOM_SITES = ("北街建行门前路外停车场", "通州区梨园中路路外停车场", "通州区西门绿洲路外停车场")
 CXYUN_COOLDOWN_FILE = "report-cooldown.json"
 RUN_ERRORS = (*TASK_ERRORS, BadZipFile, LoginRequiredError, TypeError, KeyError)
 SECRET_FIELD = re.compile(
@@ -174,6 +176,8 @@ def clean_reason(message, fallback="任务未能完成。"):
 
 
 def reason(error):
+    if isinstance(error, BrowserStartTimeout):
+        return str(error)
     if isinstance(error, BrowserTimeout):
         return "等待平台页面响应超时，未能完成当前操作。"
     if isinstance(error, BrowserError):
@@ -222,7 +226,7 @@ def verify_primary(events, profile, browser, interactive):
             if interactive and snapshot is None:
                 raise LoginRequiredError("利民停车需要首次登录验证。")
             events.send("auth", status="verifying", message="正在验证浏览器登录。")
-            with open_session(profile, browser, snapshot, verifying=True) as (context, page):
+            with open_session(profile, browser, snapshot) as (context, page):
                 require_verified(page)
                 save_snapshot(profile, capture_session(context, page))
         except (LoginRequiredError, BrowserTimeout) as error:
@@ -232,7 +236,7 @@ def verify_primary(events, profile, browser, interactive):
             events.send("auth", status="verifying", message="正在打开利民停车登录窗口。请在官方页面完成登录和人工验证。")
             snapshot = capture_interactive(profile, browser)
             events.send("auth", status="verifying", message="正在确认利民停车项目目录。")
-            with open_session(profile, browser, snapshot, verifying=True) as (context, page):
+            with open_session(profile, browser, snapshot) as (context, page):
                 require_verified(page)
                 save_snapshot(profile, capture_session(context, page))
         events.send("auth", status="verified", message="浏览器账号验证通过。")
@@ -256,12 +260,15 @@ def save_cxyun_cooldown(profile, until):
 def verify(events, profile, browser, interactive, platform="both"):
     secondary = profile / cxyun.PROVIDER
     primary = 3
-    if platform == "both":
-        events.send("auth", platform=cxyun.PROVIDER, status="verifying", message="正在等待验证智慧停车。")
+    if platform in {"both", "limin"}:
+        if platform == "both":
+            events.send("auth", platform=cxyun.PROVIDER, status="verifying", message="正在等待验证智慧停车。")
         try:
             primary = verify_primary(events, profile, browser, interactive)
         except RUN_ERRORS as error:
             events.send("auth", status="needs_login", message=reason(error))
+        if platform == "limin":
+            return primary
     events.send("auth", platform=cxyun.PROVIDER, status="verifying", message="正在检查智慧停车登录。")
     try:
         with exclusive_output(secondary):
@@ -319,7 +326,16 @@ def load_request(path):
     cancel = Path(content.get("cancelFile") or (folder / ".cancel")).resolve()
     if cancel.parent != folder:
         raise ValueError("取消标记必须在当前任务文件夹。")
-    return ledger, folder, profile, start, end, workers, find_browser(content.get("browser")), cancel, business, rent
+    wisdom = content.get("wisdom", {})
+    if not isinstance(wisdom, dict) or type(wisdom.get("manual", False)) is not bool:
+        raise ValueError("智慧停车手动填报设置无效。")
+    sites = wisdom.get("sites", list(DEFAULT_WISDOM_SITES))
+    if not isinstance(sites, list) or any(not isinstance(name, str) or not cxyun.name_key(name) for name in sites):
+        raise ValueError("智慧停车名单须由非空的车场名称组成。")
+    if len({cxyun.name_key(name) for name in sites}) != len(sites):
+        raise ValueError("智慧停车名单有重复的车场名称。")
+    wisdom_sites = set() if wisdom.get("manual", False) else {cxyun.name_key(name) for name in sites}
+    return ledger, folder, profile, start, end, workers, find_browser(content.get("browser")), cancel, business, rent, wisdom_sites
 
 
 def check_cancelled(marker):
@@ -329,6 +345,62 @@ def check_cancelled(marker):
 
 def needs_billing(entry):
     return "billing" in entry and entry["billing"].get("state") != "verified"
+
+
+def unattempted_park(name):
+    return dict(source_name=name, state="unattempted", channels=[], project_code="", matched_name="")
+
+
+def prepare_sources(entries, args):
+    names = Counter(cxyun.name_key(entry["source_name"]) for entry in entries)
+    secondary = []
+    for index, entry in enumerate(entries):
+        if entry.get("provider") == cxyun.PROVIDER:
+            previous = entry
+            source_name = previous["source_name"]
+            primary = previous.pop("primary_result", None)
+            entry = unattempted_park(source_name)
+            if isinstance(primary, dict):
+                entry.update(primary, source_name=source_name)
+            entry["wisdom_result"] = previous
+            entries[index] = entry
+        if old := entry.pop("fallback_progress", None):
+            entry.setdefault("wisdom_result", old)
+        key = cxyun.name_key(entry["source_name"])
+        if key not in args.wisdom_sites:
+            continue
+        supplement = entry.setdefault("wisdom_result", dict(
+            unattempted_park(entry["source_name"]), provider=cxyun.PROVIDER, note="等待查询智慧停车。"
+        ))
+        if names[key] > 1:
+            # A single online site cannot be assigned to multiple ledger rows.
+            supplement.update(state="ambiguous", channels=[], note="台账中有规范化后同名的地块，无法唯一补查。")
+        if args.business == "unfilled":
+            supplement.setdefault("billing", {"state": "pending"})
+        secondary.append(index)
+    return secondary
+
+
+def select_results(entries, secondary):
+    selected = entries.copy()
+    for index in secondary:
+        entry = entries[index]
+        wisdom = entry["wisdom_result"]
+        if (wisdom["state"] in COMPLETE and entry["state"] in SUPPLEMENTARY_STATES
+                and not entry.get("match_conflict") and entry.get("billing", {}).get("state") != "verified"
+                and not any(lane["state"] in COMPLETE for lane in entry.get("channels", []))):
+            selected[index] = wisdom
+    return selected
+
+
+def source_issues(entries, secondary, selected, *, confirmed_only=False):
+    issues = manifest_issues(selected, confirmed_only=confirmed_only)
+    for index in secondary:
+        wisdom = entries[index]["wisdom_result"]
+        if wisdom is not selected[index]:
+            issues.extend({**issue, "name": f"智慧停车 · {issue['name']}"}
+                          for issue in manifest_issues([wisdom], confirmed_only=confirmed_only))
+    return issues
 
 
 def manifest_counts(entries):
@@ -366,6 +438,10 @@ def manifest_issues(entries, *, confirmed_only=False):
                 lane_reasons.append(f"{lane['channel']}：{lane_reason}")
         if lane_reasons:
             detail = "；".join(lane_reasons)
+        if retries := entry.get("fallback_retries"):
+            detail = f"智慧停车已重试 {retries} 次。{detail}"
+        if primary_note := entry.get("primary_result", {}).get("note"):
+            detail += f" 利民停车：{clean_reason(primary_note)}"
         issues.append({"name": entry["source_name"], "state": state, "reason": detail})
     return issues
 
@@ -378,6 +454,8 @@ def merge_progress(resolved, previous, args):
     start = datetime.combine(args.start, time.min)
     end = datetime.combine(args.end, time(23, 59, 59))
     for index, (current, old) in enumerate(zip(merged, previous, strict=True)):
+        if "wisdom_result" in old:
+            current["wisdom_result"] = old["wisdom_result"]
         channels = old.get("channels", [])
         code = old["project_code"]
         if getattr(args, "business", "operated") == "unfilled":
@@ -479,15 +557,31 @@ def process_queue(events, queue, entries, args, manifest, page, marker, manifest
             return
 
 
-def export_with_sessions(events, profile, browser, entries, indices, args, manifest, workers, marker):
+def export_with_sessions(events, profile, browser, entries, indices, args, manifest, workers, marker, metrics):
     check_cancelled(marker)
     started = monotonic()
     counts = CombinedCounts()
     activity = ParkActivity()
+
+    @contextmanager
+    def measure():
+        try:
+            yield
+        finally:
+            metrics.update(http=counts.total, httpPeak=counts.peak, api=counts.api, apiPeak=counts.api_peak,
+                           elapsedSeconds=round(monotonic() - started, 1), workersRequested=workers,
+                           workers=len(activity.workers), parksPeak=activity.peak)
+
+    def attach_primary(context):
+        counts.attach(context)
+        events.send("progress", phase="catalog", current="", message="正在验证利民项目目录权限。",
+                    **manifest_counts(entries))
+
     snapshot = load_snapshot(profile)
-    events.send("progress", phase="catalog", current="", message="正在核对平台项目目录。",
+    events.send("progress", phase="catalog", current="", message="正在启动利民导出浏览器。",
                 **manifest_counts(entries))
-    with exclusive_output(profile), open_session(profile, browser, snapshot, on_context=counts.attach) as (context, page):
+    with (measure(), exclusive_output(profile),
+          open_session(profile, browser, snapshot, on_context=attach_primary) as (context, page)):
         require_verified(page)
         snapshot = capture_session(context, page)
         save_snapshot(profile, snapshot)
@@ -497,6 +591,8 @@ def export_with_sessions(events, profile, browser, entries, indices, args, manif
         for entry in primary:
             if entry["state"] in COMPLETE and entry.get("project_code") and entry.get("matched_name"):
                 aliases.setdefault(entry["source_name"], entry)
+        events.send("progress", phase="catalog", current="", message="正在匹配利民项目目录。",
+                    **manifest_counts(entries))
         resolved = resolve_roster(page, names, known_aliases=aliases, project_codes=args.project_codes,
                                   check_cancelled=lambda: check_cancelled(marker))
         for index, entry in zip(indices, merge_progress(resolved, primary, args), strict=True):
@@ -544,9 +640,6 @@ def export_with_sessions(events, profile, browser, entries, indices, args, manif
                 first_worker()
         except Cancelled:
             pass
-    return {"http": counts.total, "httpPeak": counts.peak, "api": counts.api, "apiPeak": counts.api_peak,
-            "elapsedSeconds": round(monotonic() - started, 1), "workersRequested": workers,
-            "workers": len(activity.workers), "parksPeak": activity.peak}
 
 
 def export_cxyun(events, profile, browser, entries, indices, args, manifest, marker):
@@ -556,6 +649,8 @@ def export_cxyun(events, profile, browser, entries, indices, args, manifest, mar
     active = "智慧停车"
     requests = None
     paused_until = 0
+    supplements = {index: entries[index].get("wisdom_result", entries[index]) for index in indices}
+    nested = [index for index in indices if "wisdom_result" in entries[index]]
 
     def attach(context):
         nonlocal traffic
@@ -566,13 +661,16 @@ def export_cxyun(events, profile, browser, entries, indices, args, manifest, mar
 
     def publish(phase, message):
         save_manifest(manifest, entries, scope(args))
-        events.send("issues", issues=manifest_issues(entries, confirmed_only=True))
-        events.send("progress", phase=phase, current=active, message=message, **manifest_counts(entries))
+        selected = select_results(entries, nested)
+        events.send("issues", issues=source_issues(entries, nested, selected, confirmed_only=True))
+        events.send("progress", phase=phase, current=active, message=message, **manifest_counts(selected))
         events.send("log", level="info", message=f"{active} · {message}")
 
     def mark_unfinished(state, detail):
         for index in indices:
-            entry = entries[index]
+            entry = supplements[index]
+            if entry.get("fallback_retries"):
+                continue
             if entry["state"] in COMPLETE:
                 if needs_billing(entry):
                     entry["billing"].update(state="failed", note=detail)
@@ -585,9 +683,8 @@ def export_cxyun(events, profile, browser, entries, indices, args, manifest, mar
         publish("query", detail)
 
     check()
-    indices = [index for index in indices if not (
-        entries[index]["state"] in COMPLETE and not needs_billing(entries[index])
-        and cxyun.reusable_park(entries[index], args)
+    indices = [index for index, entry in supplements.items() if entry["state"] != "ambiguous" and not (
+        entry["state"] in COMPLETE and not needs_billing(entry) and cxyun.reusable_park(entry, args)
     )]
     if not indices:
         return {}
@@ -606,8 +703,31 @@ def export_cxyun(events, profile, browser, entries, indices, args, manifest, mar
 
                 events.send("auth", platform=cxyun.PROVIDER, status="verified", message="智慧停车登录已验证。")
                 for index in indices:
-                    active = entries[index]["source_name"]
-                    cxyun.process_park(requests.get, catalog, entries[index], args, publish, check, reason)
+                    entry = supplements[index]
+                    active = entry["source_name"]
+                    entry.pop("fallback_retries", None)
+                    for attempt in range(cxyun.MAX_RETRIES + 1):
+                        try:
+                            cxyun.process_park(requests.get, catalog, entry, args, publish, check, reason)
+                        except (*TASK_ERRORS, TypeError, KeyError) as error:
+                            detail = reason(error)
+                            if entry["state"] in COMPLETE and needs_billing(entry):
+                                entry["billing"].update(state="failed", note=detail)
+                            else:
+                                entry.update(state="export_failed", note=detail)
+                        if (entry["state"] == "missing" or
+                                (entry["state"] in COMPLETE and not needs_billing(entry))):
+                            break
+                        if attempt == cxyun.MAX_RETRIES:
+                            entry["fallback_retries"] = attempt
+                            if entry["state"] in COMPLETE:
+                                bill = entry["billing"]
+                                bill["note"] = f"智慧停车已重试 {attempt} 次。{bill.get('note') or '收费日报未完成。'}"
+                            publish("query", f"智慧停车已重试 {attempt} 次，当前车场仍有未完成项。")
+                        else:
+                            check()
+                            events.send("log", level="warning",
+                                        message=f"{active} · 智慧停车重试（第 {attempt + 1}/{cxyun.MAX_RETRIES} 次）。")
     except Cancelled:
         pass
     except cxyun.ReportCooldown as error:
@@ -655,14 +775,14 @@ def publish_result(events, folder, status, result, *, manifest_ready):
     return 2 if result["status"] == "error" else 0
 
 
-def mark_validation_failures(report, entries):
+def mark_validation_failures(report, entries, sheet_name="车场与通道核对"):
     """Read the audit tab only on failures, without revalidating all raw reports."""
     from openpyxl import load_workbook
 
     book = load_workbook(report, read_only=True, data_only=True)
     failed = defaultdict(dict)
     try:
-        sheet = book["车场与通道核对"]
+        sheet = book[sheet_name]
         sheet.reset_dimensions()
         for values in sheet.iter_rows(min_row=6, max_col=len(HEADERS), values_only=True):
             row = dict(zip(HEADERS, values))
@@ -701,13 +821,14 @@ def finish_message(status, result, run_issue):
 def run(events, request_path):
     from ledger import read_ledger, read_rent, write_ledger
 
-    source, folder, profile, start, end, workers, browser, marker, business, rent_path = load_request(request_path)
+    source, folder, profile, start, end, workers, browser, marker, business, rent_path, wisdom_sites = load_request(request_path)
     run_started = monotonic()
     args = SimpleNamespace(start=start, end=end, status=None, new_export=False, business=business,
-                           output_dir=folder / "原始报表", pending_dir=folder / ".pending")
+                           output_dir=folder / "原始报表", pending_dir=folder / ".pending", wisdom_sites=wisdom_sites)
     manifest = folder / "入场通道导出进度.json"
     with exclusive_output(folder):
         entries = []
+        secondary = []
         result = dict(summaryPath="", ledgerPath="", metrics={})
         manifest_ready = False
         measures = None
@@ -728,31 +849,22 @@ def run(events, request_path):
                 rents = read_rent(rent_path, names)
             stage = "载入任务进度"
             entries = load_progress(manifest, names, args)
-            secondary = [index for index, entry in enumerate(entries) if cxyun.applies(entry["source_name"])]
-            secondary_set = set(secondary)
-            primary = [index for index in range(len(entries)) if index not in secondary_set]
-            for index in secondary:
-                entry = entries[index]
-                if entry.get("provider") != cxyun.PROVIDER:
-                    entries[index] = dict(source_name=entry["source_name"], provider=cxyun.PROVIDER,
-                                          state="unattempted", channels=[], project_code="", matched_name="",
-                                          note="等待查询智慧停车。")
+            secondary = prepare_sources(entries, args)
+            primary = list(range(len(entries)))
             if rents is not None:
                 for entry in entries:
                     entry.setdefault("billing", {"state": "pending"})
             save_manifest(manifest, entries, scope(args))
             manifest_ready = True
             stage, issue_state = "平台导出", "export_failed"
+            primary_stats = {}
             try:
                 if primary:
-                    result["metrics"] = export_with_sessions(
-                        events, profile, browser, entries, primary, args, manifest, workers, marker)
+                    export_with_sessions(
+                        events, profile, browser, entries, primary, args, manifest, workers, marker, primary_stats)
             except Cancelled:
                 pass
             except (*TASK_ERRORS, LoginRequiredError) as error:
-                counts = manifest_counts(entries)
-                if not secondary and not counts["completed"] and not counts["channels"]:
-                    raise
                 detail = reason(error)
                 if isinstance(error, LoginRequiredError):
                     events.send("auth", status="needs_login", message=detail)
@@ -762,6 +874,9 @@ def run(events, request_path):
                 save_manifest(manifest, entries, scope(args))
                 run_issues.append({"name": "利民停车平台导出", "state": issue_state, "reason": detail})
                 events.send("log", level="error", message=finish_message("partial", result, run_issues[-1]))
+            finally:
+                if primary_stats:
+                    result["metrics"].update(primary_stats, primary=primary_stats)
             if secondary and not marker.is_file() and (
                     stats := export_cxyun(events, profile, browser, entries, secondary, args, manifest, marker)):
                 metrics = result["metrics"]
@@ -776,29 +891,40 @@ def run(events, request_path):
                 metrics["workersRequested"] = workers
             stage, issue_state = "通道汇总", "report_failed"
             report, ledger_path, metrics_path = next_result_paths(folder, source)
+            selected = select_results(entries, secondary)
+            wisdom = [entries[index]["wisdom_result"] for index in secondary]
             events.send("progress", phase="summary", current="", message="正在生成和核验 Excel，保留已完成记录。",
-                        **manifest_counts(entries))
-            measures = build_report(manifest, report, start, end)
+                        **manifest_counts(selected))
+            measures = build_report(manifest, report, start, end, selected=selected, wisdom=wisdom)
             result["summaryPath"] = str(report)
             if measures["failed_channels"]:
-                if mark_validation_failures(report, entries):
+                if mark_validation_failures(report, selected):
                     save_manifest(manifest, entries, scope(args))
-                if not any(entry["state"] in {"export_failed", "validation_failed"} for entry in entries):
+                if not any(entry["state"] in {"export_failed", "validation_failed"} for entry in selected):
                     run_issues.append({"name": "报表核验", "state": "validation_failed",
                                        "reason": f"有 {measures['failed_channels']} 个通道未通过核验，详见通道汇总。"})
+            if measures["wisdom_failed_channels"]:
+                chosen = {id(entry) for entry in selected}
+                additional = [entry for entry in wisdom if id(entry) not in chosen]
+                if mark_validation_failures(report, additional, "智慧停车通道核对"):
+                    save_manifest(manifest, entries, scope(args))
+                if not any(entry["state"] in {"export_failed", "validation_failed"} for entry in additional):
+                    run_issues.append({"name": "智慧停车通道核验", "state": "validation_failed",
+                                       "reason": f"有 {measures['wisdom_failed_channels']} 个通道未通过核验。"})
             if marker.is_file():
                 status = "cancelled"
             else:
                 stage, issue_state = "台账生成", "ledger_failed"
-                bills = {entry["source_name"]: entry.get("billing", {}) for entry in entries} if rents is not None else None
+                bills = {entry["source_name"]: entry.get("billing", {}) for entry in selected} if rents is not None else None
                 summary = write_ledger(source, report, ledger_path, start, end, rents=rents, bills=bills)
                 field_issues = [item for item in summary.get("unfilled_issues", []) if item["state"] != "billing_failed"]
                 result.update(ledgerPath=str(ledger_path), **({"ledgerSummary": summary} if isinstance(summary, dict) else {}))
                 if (not run_issues and not field_issues and not measures["failed_channels"]
-                        and all(entry["state"] in COMPLETE and not needs_billing(entry) for entry in entries)):
+                        and not measures["wisdom_failed_channels"]
+                        and all(entry["state"] in COMPLETE and not needs_billing(entry) for entry in (*selected, *wisdom))):
                     status = "complete"
-                elif not measures["validated_channels"] and all(entry["state"] not in COMPLETE for entry in entries) and any(
-                    entry["state"] in {"export_failed", "validation_failed"} for entry in entries
+                elif not measures["validated_channels"] and all(entry["state"] not in COMPLETE for entry in selected) and any(
+                    entry["state"] in {"export_failed", "validation_failed"} for entry in selected
                 ):
                     status = "error"
         except LoginRequiredError as error:
@@ -820,10 +946,11 @@ def run(events, request_path):
                 events.send("log", level="warning", message=f"请求统计未能保存。{detail}")
                 if status == "complete":
                     status = "partial"
-        result.update(manifest_counts(entries))
+        selected = select_results(entries, secondary)
+        result.update(manifest_counts(selected))
         if measures is not None:
             result.update(records=measures["merged_rows"], channels=measures["validated_channels"] + measures["zero_channels"])
-        result["issues"] = run_issues + manifest_issues(entries) + field_issues
+        result["issues"] = run_issues + source_issues(entries, secondary, selected) + field_issues
         result["message"] = finish_message(status, result, run_issues[-1] if run_issues else None)
         return publish_result(events, folder, status, result, manifest_ready=manifest_ready)
 
@@ -838,7 +965,7 @@ def main():
     auth.add_argument("--profile", type=Path, required=True)
     auth.add_argument("--browser")
     auth.add_argument("--interactive", action="store_true")
-    auth.add_argument("--platform", choices=("both", cxyun.PROVIDER), default="both")
+    auth.add_argument("--platform", choices=("both", "limin", cxyun.PROVIDER), default="both")
     task = commands.add_parser("run", help="执行导出请求")
     task.add_argument("--request", type=Path, required=True)
     args = parser.parse_args()

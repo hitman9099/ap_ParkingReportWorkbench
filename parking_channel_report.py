@@ -201,19 +201,34 @@ def write_audit(sheet, outcomes, start, end):
     return measures
 
 
-def build_report(manifest, output, start, end):
-    entries = load_entries(manifest)
+def build_report(manifest, output, start, end, *, selected=None, wisdom=None):
+    entries = load_entries(manifest) if selected is None else selected
     output = output.resolve()
-    outcomes = reconcile(entries, manifest.resolve().parent, output,
-                         datetime.combine(start, time.min), datetime.combine(end, time(23, 59, 59)))
+    folder = manifest.resolve().parent
+    first, last = datetime.combine(start, time.min), datetime.combine(end, time(23, 59, 59))
+    outcomes = reconcile(entries, folder, output, first, last)
     workbook = Workbook(write_only=True)
     sheet = workbook.create_sheet("车场与通道核对")
     written = write_details(workbook, outcomes, metadata=CHANNEL_METADATA, tally_column="状态")
     measures = write_audit(sheet, outcomes, start, end)
     if written != measures["merged_rows"] or written != sum(measures["status_counts"].values()):
         raise ValueError("通道审计条数与写入明细条数不一致。")
-    if any(entry.get("provider") == "cxyun" for entry in entries):
-        write_cxyun_receipts(workbook, entries)
+    if wisdom is None:
+        wisdom = [entry for entry in entries if entry.get("provider") == "cxyun"]
+    measures["wisdom_failed_channels"] = 0
+    if wisdom:
+        write_cxyun_receipts(workbook, wisdom)
+        chosen = {id(entry) for entry in entries}
+        additional = [entry for entry in wisdom if id(entry) not in chosen]
+        if additional:
+            wisdom_outcomes = reconcile(additional, folder, output, first, last)
+            audit = workbook.create_sheet("智慧停车通道核对")
+            written = write_details(workbook, wisdom_outcomes, metadata=CHANNEL_METADATA, tally_column="状态",
+                                    sheet_prefix="智慧停车车辆明细")
+            wisdom_measures = write_audit(audit, wisdom_outcomes, start, end)
+            if written != wisdom_measures["merged_rows"]:
+                raise ValueError("智慧停车通道审计条数与写入明细条数不一致。")
+            measures["wisdom_failed_channels"] = wisdom_measures["failed_channels"]
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent) as staging:
         ready = Path(staging) / "report.xlsx"

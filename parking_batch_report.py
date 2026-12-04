@@ -187,7 +187,7 @@ def write_reconciliation(book, outcomes, start, end, status):
     return measures
 
 
-def write_details(book, outcomes, *, metadata=DETAIL_METADATA, tally_column=None):
+def write_details(book, outcomes, *, metadata=DETAIL_METADATA, tally_column=None, sheet_prefix="车辆明细"):
     inputs = [item for item in outcomes if item["path"]]
     headers = tuple(dict.fromkeys(name for item in inputs for name in item["headers"]))
     if not headers:
@@ -221,7 +221,7 @@ def write_details(book, outcomes, *, metadata=DETAIL_METADATA, tally_column=None
                         sheet.auto_filter.ref = f"A1:{last_column}{current_row}"
                         sheet.close()
                     sheet_index += 1
-                    sheet = book.create_sheet(f"车辆明细{sheet_index:02d}")
+                    sheet = book.create_sheet(f"{sheet_prefix}{sheet_index:02d}")
                     sheet.freeze_panes = f"{get_column_letter(len(metadata) + 1)}2"
                     widths = tuple(width for _, _, width in metadata) + (22,) * len(headers)
                     for column, width in enumerate(widths, start=1):

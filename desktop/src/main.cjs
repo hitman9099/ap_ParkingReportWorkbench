@@ -27,6 +27,10 @@ const portableHome = process.env.PORTABLE_EXECUTABLE_DIR || (app.isPackaged ? pa
 const defaultOutput = path.resolve(portableHome);
 const allowedFinal = new Set(["complete", "partial", "cancelled", "error"]);
 const measureFields = ["completed", "total", "records", "channels"];
+const defaultWisdom = {
+  manual: false,
+  sites: ["北街建行门前路外停车场", "通州区梨园中路路外停车场", "通州区西门绿洲路外停车场"],
+};
 let appWindow;
 let activeChild;
 let action = "";
@@ -37,16 +41,33 @@ let job = null;
 let auth = { status: "unverified", message: "请先验证停车平台浏览器会话。" };
 let cxyunAuth = { status: "unverified", message: "请通过同一个按钮验证智慧停车会话。" };
 
+function validateWisdom(input) {
+  if (typeof input?.manual !== "boolean" || !Array.isArray(input.sites)
+      || input.sites.some((site) => typeof site !== "string" || !site.trim() || /[\r\n]/.test(site))) {
+    throw new Error("请每行填写一个有效的停车场名称。");
+  }
+  const sites = input.sites.map((site) => site.trim());
+  const names = sites.map((site) => site.normalize("NFKC").replace(/\s+/gu, ""));
+  if (new Set(names).size !== sites.length) throw new Error("智慧停车名单有重复的车场名称。");
+  return { manual: input.manual, sites };
+}
+
+function wisdomEnabled() {
+  return !config.wisdom.manual && config.wisdom.sites.length > 0;
+}
+
 function readSettings() {
   try {
     const saved = JSON.parse(fs.readFileSync(settingsFile, "utf8"));
     const history = Array.isArray(saved.history) ? saved.history.filter((item) =>
       item && typeof item.id === "string" && typeof item.outputDir === "string").slice(0, 200) : [];
-    return { outputDir: saved.outputDir, workers: saved.workers,
+    let wisdom = defaultWisdom;
+    try { wisdom = validateWisdom(saved.wisdom); } catch { /* older or malformed settings use the defaults */ }
+    return { outputDir: saved.outputDir, workers: saved.workers, wisdom,
       history: history.map((item) => allowedFinal.has(item.status)
         ? item : { ...item, status: "error", message: "上次任务结束前程序已退出。" }) };
   } catch {
-    return { history: [] };
+    return { history: [], wisdom: defaultWisdom };
   }
 }
 
@@ -64,6 +85,7 @@ function fullState() {
   return {
     auth,
     cxyunAuth,
+    wisdom: config.wisdom,
     defaults: {
       outputDir: config.outputDir || defaultOutput,
       workers: config.workers || 1,
@@ -405,7 +427,9 @@ function requestCancel() {
 
 function launchJob(input, prior = null) {
   if (action) throw new Error("当前任务正在运行。");
-  if (auth.status !== "verified" && cxyunAuth.status !== "verified") throw new Error("请先验证停车平台会话。");
+  if (auth.status !== "verified" && !(wisdomEnabled() && cxyunAuth.status === "verified")) {
+    throw new Error("请先验证停车平台会话。");
+  }
   action = "run";
   try {
     const request = validateRequest(input);
@@ -417,7 +441,7 @@ function launchJob(input, prior = null) {
     if (prior) fs.rmSync(cancelFile, { force: true });
     activeCancellation = cancelFile;
     fs.writeFileSync(requestFile, JSON.stringify({ ...request, outputDir: folder, profile,
-      browser: browserPath(), cancelFile }), "utf8");
+      browser: browserPath(), cancelFile, wisdom: config.wisdom }), "utf8");
     if (!prior) {
       config.outputDir = request.outputDir;
       config.workers = request.workers;
@@ -444,6 +468,17 @@ function launchJob(input, prior = null) {
 
 function registerIPC() {
   safeIPC("bootstrap", fullState);
+  safeIPC("save-wisdom", (input) => {
+    if (action) throw new Error("请在当前验证或任务结束后修改智慧停车设置。");
+    const previous = config.wisdom;
+    config.wisdom = validateWisdom(input);
+    try { saveSettings(); } catch (error) {
+      config.wisdom = previous;
+      throw error;
+    }
+    publish();
+    return fullState();
+  });
   safeIPC("new-export", () => {
     if (action === "run") throw new Error("当前任务仍在处理，请等任务结束后再新建。");
     job = null;
@@ -467,10 +502,12 @@ function registerIPC() {
     if (action) return fullState();
     action = "verify";
     try {
+      const verifyWisdom = wisdomEnabled();
       auth = { status: "verifying", message: "正在检查浏览器会话。需要登录时会打开账号验证窗口。" };
-      cxyunAuth = { status: "verifying", message: "正在等待验证智慧停车。" };
+      if (verifyWisdom) cxyunAuth = { status: "verifying", message: "正在等待验证智慧停车。" };
       publish();
       const args = ["verify", "--profile", profile, "--interactive"];
+      if (!verifyWisdom) args.push("--platform", "limin");
       const chromium = browserPath();
       if (chromium) args.push("--browser", chromium);
       await runWorker(args, (event) => {

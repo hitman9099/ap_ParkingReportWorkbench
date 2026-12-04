@@ -4,7 +4,7 @@ from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP
 from math import isfinite
 from pathlib import Path
 from posixpath import join, normpath
@@ -36,6 +36,7 @@ UTILIZATION_HEADER = "泊位利用率"
 SATURATION_HEADER = "是否出现过饱和情况"
 ACTUAL_HEADER = "实际月收入(元)"
 BUDGET_HEADER = "预算月收入(元)"
+COMPLETION_HEADER = "月收入完成率"
 SPACES_HEADER = "规划车位数"
 UNFILLED_HEADERS = (AVERAGE_HEADER, RENT_COUNT_HEADER, UTILIZATION_HEADER, SATURATION_HEADER,
                     ACTUAL_HEADER, BUDGET_HEADER, SPACES_HEADER)
@@ -175,10 +176,11 @@ def _spec(workbook):
 
 def _unfilled_columns(values):
     headers = [_header(value) for value in values]
-    issues = [field for field in UNFILLED_HEADERS if headers.count(field) != 1]
+    fields = UNFILLED_HEADERS + ((COMPLETION_HEADER,) if COMPLETION_HEADER in headers else ())
+    issues = [field for field in fields if headers.count(field) != 1]
     if issues:
         raise ValueError("已运营停车场台账2缺少唯一表头：" + "、".join(issues))
-    return {field: headers.index(field) + 1 for field in UNFILLED_HEADERS}
+    return {field: headers.index(field) + 1 for field in fields}
 
 
 def read_ledger(path, *, unfilled=False):
@@ -632,14 +634,19 @@ def _calculate_ledger_formula(formula, value_at):
         if any(v is UNKNOWN or (isinstance(v, str) and v.startswith("#")) for v in values):
             return UNKNOWN
         return sum(value for value in values if _number(value))
-    match = re.fullmatch(r'=IFERROR\(([A-Z]+[0-9]+)/\(([A-Z]+[0-9]+)\*([0-9]+(?:\.[0-9]+)?)\),""\)', formula)
+    match = re.fullmatch(
+        r'=IFERROR\(([A-Z]+[0-9]+)/(?:([A-Z]+[0-9]+)|\(([A-Z]+[0-9]+)\*([0-9]+(?:\.[0-9]+)?)\)),""\)',
+        formula,
+    )
     if match:
-        values = [value_at(row, col) for col, row, _, _ in (range_boundaries(match[i]) for i in (1, 2))]
+        values = [value_at(row, col) for col, row, _, _ in
+                  (range_boundaries(reference) for reference in (match[1], match[2] or match[3]))]
         if any(value is UNKNOWN for value in values):
             return UNKNOWN
         dividend, divisor = (0 if value is None else value for value in values)
-        if _number(dividend) and _number(divisor) and divisor and float(match[3]):
-            return dividend / (divisor * float(match[3]))
+        factor = float(match[4] or 1)
+        if _number(dividend) and _number(divisor) and divisor and factor:
+            return dividend / (divisor * factor)
         return ""
     return UNKNOWN
 
@@ -674,12 +681,18 @@ def _restore_caches(saved, ready, workbook, old_values, changed):
             return UNKNOWN
         return workbook[name].cell(row, col).value
 
-    for (name,row,col), formula in formulas.items():
-        if (name,row,col) in affected:
+    pending = [(key, formula) for key, formula in formulas.items() if key in affected]
+    # A rate can appear to the left of the two subtotal formulas it references.
+    for _ in range(2):
+        unresolved = []
+        for (name, row, col), formula in pending:
             value = _calculate_ledger_formula(formula.value, lambda r,c: value_at(name,r,c))
-            if value is not UNKNOWN:
-                calculated[(name,row,col)] = value
-                cache_values[name][formula.coordinate] = ("n" if _number(value) else "str", value)
+            if value is UNKNOWN:
+                unresolved.append(((name, row, col), formula))
+                continue
+            calculated[(name, row, col)] = value
+            cache_values[name][formula.coordinate] = ("n" if _number(value) else "str", value)
+        pending = unresolved
 
     with ZipFile(saved) as authored, ZipFile(ready, "w") as final:
         lookup = _sheet_paths(authored)
@@ -708,9 +721,28 @@ def _restore_caches(saved, ready, workbook, old_values, changed):
             final.writestr(member, data)
 
 
+def _budget_income(actual):
+    budget = actual * Decimal("0.8")
+    for threshold, precision in ((10000, "1E3"), (1000, "1E2"), (100, "1E1")):
+        if abs(budget) >= threshold:
+            return budget.quantize(Decimal(precision), rounding=ROUND_DOWN)
+    return budget.quantize(CENT, rounding=ROUND_HALF_UP)
+
+
 def _write_unfilled(sheet, spec, original_sheet, platform_counts, cxyun_minutes, days, rents, bills, put, targets):
     columns = _unfilled_columns(cell.value for cell in sheet[spec.header_row])
+    if COMPLETION_HEADER not in columns:
+        column = sheet.max_column + 1
+        sheet.cell(spec.header_row, column, COMPLETION_HEADER)
+        sheet.column_dimensions[get_column_letter(column)].width = 16
+        columns[COMPLETION_HEADER] = column
     issues, income = [], []
+
+    def write_completion(row):
+        actual = sheet.cell(row, columns[ACTUAL_HEADER])
+        budget = sheet.cell(row, columns[BUDGET_HEADER])
+        rate = sheet.cell(row, columns[COMPLETION_HEADER])
+        put(rate, f'=IFERROR({actual.coordinate}/{budget.coordinate},"")', "0.00%", recalculate=True)
 
     for site in spec.sites:
         name, row = site.name, site.row
@@ -718,12 +750,12 @@ def _write_unfilled(sheet, spec, original_sheet, platform_counts, cxyun_minutes,
         def problem(state, fields, detail):
             issues.append({"name": name, "row": row, "state": state, "fields": fields, "reason": detail})
 
-        def fill(field, value, format_code=None):
+        def fill(field, value, format_code=None, *, recalculate=False):
             cell = sheet.cell(row, columns[field])
             if cell.data_type == "f":
                 problem("ledger_field", field, f"{cell.coordinate} 已有公式，保留待核对。")
                 return False
-            put(cell, value, format_code)
+            put(cell, value, format_code, recalculate=recalculate)
             return True
 
         utilization = sheet.cell(row, columns[UTILIZATION_HEADER])
@@ -733,7 +765,7 @@ def _write_unfilled(sheet, spec, original_sheet, platform_counts, cxyun_minutes,
             problem("ledger_field", UTILIZATION_HEADER, f"{utilization.coordinate} 没有现有公式可沿用。")
 
         if name in platform_counts or name in cxyun_minutes:
-            numerator, divisor = (cxyun_minutes[name], 60 * 30) if name in cxyun_minutes else (platform_counts[name], days)
+            numerator, divisor = (cxyun_minutes[name], 60 * days) if name in cxyun_minutes else (platform_counts[name], days)
             if fill(AVERAGE_HEADER, numerator / divisor, HOURS_FORMAT):
                 spaces = decimal_value(original_sheet.cell(row, columns[SPACES_HEADER]).value)
                 if spaces is None or spaces < 0 or spaces != spaces.to_integral_value():
@@ -747,7 +779,7 @@ def _write_unfilled(sheet, spec, original_sheet, platform_counts, cxyun_minutes,
             if people is None:
                 affected.append(RENT_COUNT_HEADER)
             if rent_income is None:
-                affected.extend((ACTUAL_HEADER, BUDGET_HEADER))
+                affected.extend((ACTUAL_HEADER, BUDGET_HEADER, COMPLETION_HEADER))
             problem("rent_issue", "、".join(affected), rent_note)
         if people is not None:
             fill(RENT_COUNT_HEADER, people, COUNT_FORMAT)
@@ -755,14 +787,19 @@ def _write_unfilled(sheet, spec, original_sheet, platform_counts, cxyun_minutes,
         bill = bills.get(name, {})
         temp_income = decimal_value(bill.get("amount"), currency=True) if bill.get("state") == "verified" else None
         if temp_income is None:
-            problem("billing_failed", f"{ACTUAL_HEADER}、{BUDGET_HEADER}",
+            problem("billing_failed", f"{ACTUAL_HEADER}、{BUDGET_HEADER}、{COMPLETION_HEADER}",
                     bill.get("note") or "没有已核验的临停账单金额。")
         if temp_income is not None and rent_income is not None:
             actual = (temp_income + rent_income).quantize(CENT, rounding=ROUND_HALF_UP)
-            budget = (actual * Decimal("0.8")).quantize(CENT, rounding=ROUND_HALF_UP)
-            if fill(ACTUAL_HEADER, float(actual), HOURS_FORMAT):
-                fill(BUDGET_HEADER, float(budget), HOURS_FORMAT)
+            budget = _budget_income(actual)
+            budget_format = COUNT_FORMAT if budget == budget.to_integral_value() else HOURS_FORMAT
+            if fill(ACTUAL_HEADER, float(actual), HOURS_FORMAT, recalculate=True):
+                if fill(BUDGET_HEADER, float(budget), budget_format, recalculate=True):
+                    write_completion(row)
                 income.append((temp_income, rent_income, actual))
+    for row in spec.total_rows:
+        if all(sheet.cell(row, columns[field]).value is not None for field in (ACTUAL_HEADER, BUDGET_HEADER)):
+            write_completion(row)
     return issues, income
 
 
@@ -775,7 +812,7 @@ def _render_unfilled_review(sheet, issues, income, platform_counts, cxyun_minute
     ])
     _append(sheet, ("利民日均为已核验的平台查询总条数除以含首尾的统计天数，入场和出场均计入。",))
     if cxyun_minutes:
-        _append(sheet, ("智慧停车日均为核验后的月总停车时长（小时）除以 30。临停金额来自收费日报的实收金额。",))
+        _append(sheet, ("智慧停车日均为核验后的停车时长（小时）除以含首尾的统计天数。临停金额来自收费日报的实收金额。",))
     _append(sheet, ("过饱和沿用台账规则，按未舍入的日均停车量与规划车位数比较。",))
     _section(sheet, "收入核对", ("核对项目", "本次结果"), [
         ("已写入实收的地块数", len(income)),
@@ -785,7 +822,9 @@ def _render_unfilled_review(sheet, issues, income, platform_counts, cxyun_minute
     ])
     for row in range(sheet.max_row - 2, sheet.max_row + 1):
         sheet.cell(row, 2).number_format = HOURS_FORMAT
-    _append(sheet, ("实收需要两项金额均已核对。缺项地块的收入保留原值，预算按实收的 80% 计算。",))
+    _append(sheet, ("实收需要两项金额均已核对。缺项地块的收入保留原值。",))
+    _append(sheet, ("预算按实收的 80% 计算，百元去尾至十元、千元去尾至百元、万元及以上去尾至千元，百元以下保留原值。",))
+    _append(sheet, ("月收入完成率为实际月收入除以去尾后的预算月收入，预算为零时留空。",))
     _section(sheet, "已运营停车场台账2字段异常", ("地块名称", "台账行号", "影响字段", "待核对原因"),
              [(item["name"], item["row"], item["fields"], item["reason"]) for item in issues])
 
@@ -818,8 +857,8 @@ def write_ledger(input_path, channel_report_path, output_path, start, end, *, al
         platform_counts = {}
         cxyun_minutes = {}
 
-        def put(cell, value, format_code=None):
-            if cell.value != value:
+        def put(cell, value, format_code=None, *, recalculate=False):
+            if cell.value != value or recalculate:
                 changed.add((spec.sheet_name, cell.row, cell.column))
             cell.value = value
             if format_code:

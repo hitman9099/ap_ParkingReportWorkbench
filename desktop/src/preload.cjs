@@ -2,6 +2,7 @@ const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("parking", {
   bootstrap: () => ipcRenderer.invoke("parking:bootstrap"),
+  saveWisdom: (settings) => ipcRenderer.invoke("parking:save-wisdom", settings),
   newExport: () => ipcRenderer.invoke("parking:new-export"),
   pickLedger: () => ipcRenderer.invoke("parking:pick-ledger"),
   pickRent: () => ipcRenderer.invoke("parking:pick-ledger", "rent"),
